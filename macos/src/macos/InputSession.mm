@@ -284,6 +284,13 @@ static uint32_t mouseDownCount() {
         CGEventSourceCounterForEventType(source,kCGEventRightMouseDown)+
         CGEventSourceCounterForEventType(source,kCGEventOtherMouseDown);
 }
+static bool mouseDownAfter(NSTimeInterval timestamp) {
+    auto source=kCGEventSourceStateCombinedSessionState;
+    auto age=NSProcessInfo.processInfo.systemUptime-timestamp;
+    for(CGEventType type : {kCGEventLeftMouseDown,kCGEventRightMouseDown,kCGEventOtherMouseDown})
+        if(CGEventSourceSecondsSinceLastEventType(source,type)<age) return true;
+    return false;
+}
 @implementation CassotisInputSession {
     std::unique_ptr<cassotis::EngineClient> _engine;
     NSString *_socketPath;
@@ -310,6 +317,7 @@ static uint32_t mouseDownCount() {
     NSString *_predictionLeft, *_predictionRight;
     __weak id<IMKTextInput> _predictionClient;
     uint32_t _predictionMouseDownCount;
+    NSTimeInterval _predictionObservedAt;
     uint64_t _predictionEpoch, _predictionSequence;
     BOOL _predictionReadback;
 }
@@ -598,16 +606,57 @@ static uint32_t mouseDownCount() {
         catch(...) { _engine->disconnect(); }
     }
 }
+// Some IMK clients (including Notes and ChatGPT) report a document length
+// of zero but answer exact document-relative text requests. An overlong
+// request can return nil instead of a clipped string.
+static NSString *predictionSlice(id<IMKTextInput> client, NSRange range) {
+    if(!range.length) return @"";
+    NSRange actual=NSMakeRange(NSNotFound,0);
+    NSString *text=[client stringFromRange:range actualRange:&actual];
+    if(!text || actual.location>range.location || actual.length!=text.length) return nil;
+    NSUInteger offset=range.location-actual.location;
+    if(offset>text.length || range.length>text.length-offset) return nil;
+    return [text substringWithRange:NSMakeRange(offset,range.length)];
+}
+static NSUInteger predictionRightLength(id<IMKTextInput> client, NSUInteger caret) {
+    if(!predictionSlice(client,NSMakeRange(caret,1))) return 0;
+    NSUInteger low=1, high=64;
+    while(low<high) {
+        NSUInteger mid=low+(high-low+1)/2;
+        if(predictionSlice(client,NSMakeRange(caret,mid))) low=mid;
+        else high=mid-1;
+    }
+    return low;
+}
 - (BOOL)readPredictionLeft:(NSString **)left right:(NSString **)right
-                     caret:(NSUInteger *)caret length:(NSUInteger *)length {
+                     caret:(NSUInteger *)caret length:(NSUInteger *)length discoverRight:(BOOL)discoverRight {
     @try {
         id<IMKTextInput> client=self.client;
         NSRange range=[client selectedRange];
         NSInteger size=[client length];
-        if(!client || size<0 || size==NSNotFound || range.length || range.location>(NSUInteger)size) return NO;
-        NSUInteger n=MIN(range.location,64), m=MIN((NSUInteger)size-range.location,64);
-        NSString *a=n?[client attributedSubstringFromRange:NSMakeRange(range.location-n,n)].string:@"";
-        NSString *b=m?[client attributedSubstringFromRange:NSMakeRange(range.location,m)].string:@"";
+        if(!client || size<0 || size==NSNotFound || range.length || range.location>NSIntegerMax-64) return NO;
+        NSUInteger n=MIN(range.location,64), m=0;
+        NSRange prefix=NSMakeRange(range.location-n,n);
+        NSString *a=nil, *b=nil;
+        if(size==0 && [(id)client respondsToSelector:@selector(stringFromRange:actualRange:)]) {
+            a=predictionSlice(client,prefix);
+            if(!a) return NO;
+            if(!discoverRight) {
+                if(range.location!=_predictionCaret) return NO;
+                m=MIN(_predictionLength-_predictionCaret,64);
+                // The previously verified right edge must still be an edge.
+                if(m<64 && predictionSlice(client,NSMakeRange(range.location+m,1))) return NO;
+            } else {
+                m=predictionRightLength(client,range.location);
+            }
+            b=predictionSlice(client,NSMakeRange(range.location,m));
+            size=(NSInteger)(range.location+m);
+        } else {
+            if(range.location>(NSUInteger)size) return NO;
+            m=MIN((NSUInteger)size-range.location,64);
+            a=n?[client attributedSubstringFromRange:prefix].string:@"";
+            b=m?[client attributedSubstringFromRange:NSMakeRange(range.location,m)].string:@"";
+        }
         if(!a || !b || a.length!=n || b.length!=m) return NO;
         if(n && CFStringIsSurrogateLowCharacter([a characterAtIndex:0])) a=[a substringFromIndex:1];
         if(m && CFStringIsSurrogateHighCharacter([b characterAtIndex:m-1])) b=[b substringToIndex:m-1];
@@ -615,33 +664,62 @@ static uint32_t mouseDownCount() {
         return YES;
     } @catch(NSException *exception) { (void)exception; return NO; }
 }
-- (void)capturePredictionPosition {
+- (void)capturePredictionPositionFromSelection:(NSRange)selection {
     NSString *left=nil, *right=nil;
     NSUInteger caret=0, length=0;
-    _predictionLeft=nil;
-    if([self readPredictionLeft:&left right:&right caret:&caret length:&length]) {
+    _predictionLeft=nil; _predictionRight=nil; _predictionClient=nil;
+    if([self readPredictionLeft:&left right:&right caret:&caret length:&length discoverRight:YES]) {
         _predictionLeft=left; _predictionRight=right;
         _predictionCaret=caret; _predictionLength=length;
         // IMK's uniqueClientIdentifierString generates a new value per call.
         // The session receives the actual input client on activation and events.
         _predictionClient=self.client;
-    }
+    } else if(selection.location!=NSNotFound && selection.length==0) _predictionClient=self.client;
 }
-- (BOOL)predictionPositionMatches {
+- (BOOL)predictionPositionMatchesSettlingEmptyLine:(BOOL)settling {
     NSString *left=nil, *right=nil;
     NSUInteger caret=0, length=0;
     if(!_active || !_predictionClient || _predictionClient!=self.client || !_predictionLeft ||
-       ![self readPredictionLeft:&left right:&right caret:&caret length:&length]) return NO;
-    return caret==_predictionCaret && length==_predictionLength &&
-        [_predictionLeft isEqual:left] && [_predictionRight isEqual:right];
+       ![self readPredictionLeft:&left right:&right caret:&caret length:&length discoverRight:settling] ||
+       caret!=_predictionCaret || ![_predictionLeft isEqual:left]) return NO;
+    if(settling) {
+        if(length-caret!=right.length || !(right.length==0 || [right isEqual:@"\n"] || [right isEqual:@"\n\n"])) return NO;
+        _predictionRight=right; _predictionLength=length;
+    }
+    return length==_predictionLength && [_predictionRight isEqual:right];
 }
-- (void)observePrediction:(BOOL)retry {
+- (BOOL)predictionPositionMatches { return [self predictionPositionMatchesSettlingEmptyLine:NO]; }
+- (BOOL)prepareMarkedEmptyLine:(NSUInteger)preeditLength {
+    if(!preeditLength || !_predictionClient) return NO;
+    if(_predictionLeft && (![_predictionRight isEqual:@"\n"] ||
+       (_predictionCaret && ![_predictionLeft hasSuffix:@"\n"]))) return NO;
+    @try {
+        id<IMKTextInput> client=self.client;
+        if(client!=_predictionClient || [client length]!=0 ||
+           ![(id)client respondsToSelector:@selector(stringFromRange:actualRange:)]) return NO;
+        NSRange marked=[client markedRange], selected=[client selectedRange];
+        // Chromium exposes the IME-owned marked range even when it omits the
+        // marked string from document reads. The committed text is read back in full.
+        NSUInteger start=_predictionLeft?_predictionCaret:0;
+        if(marked.location!=start || marked.length!=preeditLength || selected.length ||
+           selected.location!=NSMaxRange(marked) || predictionSlice(client,NSMakeRange(selected.location,1))) return NO;
+        if(!_predictionLeft) {
+            // A newly focused editor can initially report the previous caret
+            // and reject its prefix. Only our marked range at absolute zero
+            // can establish the missing empty prefix before this commit.
+            _predictionLeft=@""; _predictionRight=@""; _predictionCaret=0; _predictionLength=0;
+        }
+        return YES;
+    } @catch(NSException *exception) { (void)exception; return NO; }
+}
+- (void)observePrediction:(BOOL)retry settlingEmptyLine:(BOOL)settling {
     if(!_predictionReadback) return;
-    if(![self predictionPositionMatches]) {
+    NSTimeInterval observedAt=NSProcessInfo.processInfo.systemUptime;
+    if(![self predictionPositionMatchesSettlingEmptyLine:settling]) {
         if(retry) {
             uint64_t epoch=_predictionEpoch, token=_result.predictionToken;
             dispatch_async(dispatch_get_main_queue(), ^{
-                if(self->_predictionEpoch==epoch && self->_result.predictionToken==token) [self observePrediction:NO];
+                if(self->_predictionEpoch==epoch && self->_result.predictionToken==token) [self observePrediction:NO settlingEmptyLine:NO];
             });
         } else [self clearPrediction];
         return;
@@ -651,12 +729,13 @@ static uint32_t mouseDownCount() {
         auto next=_engine->observePrediction(_result.predictionToken,_predictionEpoch,_predictionSequence,utf8(_predictionLeft));
         if(next.predictionMode!=cassotis::PredictionMode::List) { [self clearPrediction]; return; }
         _result=std::move(next);
+        _predictionObservedAt=observedAt;
         _predictionMouseDownCount=mouseDownCount();
         [_panel showResult:_result client:self.client];
         if(!_panel.visible) [self clearPrediction];
     } catch(...) { [self clearPrediction]; }
 }
-- (void)expectPredictionAfter:(NSString *)text {
+- (void)expectPredictionAfter:(NSString *)text settlingEmptyLine:(BOOL)settling {
     if(!_predictionLeft || _committing) { [self clearPrediction]; return; }
     _predictionCaret+=text.length; _predictionLength+=text.length;
     NSString *left=[_predictionLeft stringByAppendingString:text];
@@ -664,7 +743,17 @@ static uint32_t mouseDownCount() {
     if(start && CFStringIsSurrogateLowCharacter([left characterAtIndex:start])) ++start;
     _predictionLeft=[left substringFromIndex:start];
     _predictionReadback=YES;
-    [self observePrediction:YES];
+    if(settling) {
+        // An empty paragraph can expose a layout newline which disappears
+        // during composition. Notes removes it on commit; Chromium publishes
+        // two after updating its editor. Lock the exact right edge before any
+        // buttons become clickable. Typing or leaving cancels the pending token.
+        uint64_t epoch=_predictionEpoch, token=_result.predictionToken;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,50*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+            if(self->_predictionEpoch==epoch && self->_result.predictionToken==token)
+                [self observePrediction:NO settlingEmptyLine:YES];
+        });
+    } else [self observePrediction:YES settlingEmptyLine:NO];
 }
 - (void)choosePrediction:(NSInteger)slot {
     if(_result.predictionMode!=cassotis::PredictionMode::List || slot<0 ||
@@ -681,12 +770,13 @@ static uint32_t mouseDownCount() {
         NSString *text=str(word);
         @try { [client insertText:text replacementRange:NSMakeRange(NSNotFound,NSNotFound)]; }
         @catch(NSException *exception) { (void)exception; [_panel orderOut:nil]; [self clearPrediction]; return; }
-        if(_predictionEpoch==epoch && client==self.client) [self expectPredictionAfter:text];
+        if(_predictionEpoch==epoch && client==self.client) [self expectPredictionAfter:text settlingEmptyLine:NO];
         if(_result.predictionMode!=cassotis::PredictionMode::List) [_panel orderOut:nil];
     } catch(...) { [self clearPrediction]; }
 }
 - (void)apply:(const cassotis::Result &)r {
     if(!r.preedit.empty()) [self cancelModeFeedback];
+    BOOL settling=r.predictionMode==cassotis::PredictionMode::Commit && [self prepareMarkedEmptyLine:str(_result.preedit).length];
     _result=r;
     _pollAttempts=0;
     id client=self.client;
@@ -707,11 +797,11 @@ static uint32_t mouseDownCount() {
                 ++_predictionSequence;
                 // Replace the pinyin list in the same nonactivating window when
                 // the document already confirms the insert. Hide it during a retry.
-                [self expectPredictionAfter:str(r.commit)];
+                [self expectPredictionAfter:str(r.commit) settlingEmptyLine:settling];
                 if(_result.predictionMode!=cassotis::PredictionMode::List) [_panel orderOut:nil];
             } else {
                 [_panel showResult:r client:client];
-                if(r.preedit.empty()) { _predictionLeft=nil; _predictionRight=nil; }
+                if(r.preedit.empty()) { _predictionLeft=nil; _predictionRight=nil; _predictionClient=nil; }
             }
         }
     } @catch(NSException *e) {
@@ -738,7 +828,11 @@ static uint32_t mouseDownCount() {
         // A click in the system's menu bar need not reach the IMK client. The
         // counter also covers menus owned by another process, without a global event tap.
         uint32_t clicks=mouseDownCount();
-        if(clicks!=_predictionMouseDownCount && !NSPointInRect(NSEvent.mouseLocation,_panel.frame)) {
+        // The global counter can advance after the panel has moved to the
+        // new caret. The click that selected the preceding word predates
+        // this observation, even if its old position is outside the new panel.
+        if(clicks!=_predictionMouseDownCount && !NSPointInRect(NSEvent.mouseLocation,_panel.frame) &&
+           mouseDownAfter(_predictionObservedAt)) {
             [self clearPrediction]; return;
         }
         _predictionMouseDownCount=clicks;
@@ -935,7 +1029,7 @@ static uint32_t mouseDownCount() {
         }
         if(!release && event.type==NSEventTypeKeyDown) {
             if(state.predictionEnabled && state.mode==0 && _result.preedit.empty() && !key.special &&
-               key.text.size()==1 && isalpha((unsigned char)key.text[0])) [self capturePredictionPosition];
+               key.text.size()==1 && isalpha((unsigned char)key.text[0])) [self capturePredictionPositionFromSelection:selection];
             [self syncSurrounding];
         }
         auto result=_engine->key(key);

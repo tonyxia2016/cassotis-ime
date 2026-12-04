@@ -9,13 +9,32 @@
 
 @interface BenchField : NSTextView
 @property(nonatomic) BOOL hideRange;
+@property(nonatomic) BOOL reportZeroLength;
+@property(nonatomic) BOOL simulateEmptyParagraph;
+@property(nonatomic) BOOL staleInitialCaret;
+@property(nonatomic) NSUInteger committedLayoutBreaks;
 @property(nonatomic) NSTimeInterval wroteAt;
 @end
 @implementation BenchField
-- (NSInteger)length { return (NSInteger)self.string.length; }
+- (NSRange)selectedRange {
+    return self.staleInitialCaret?NSMakeRange(11,0):[super selectedRange];
+}
+- (NSInteger)length { return self.reportZeroLength?0:(NSInteger)self.string.length; }
 - (NSString *)uniqueClientIdentifierString { return NSProcessInfo.processInfo.globallyUniqueString; }
 - (NSAttributedString *)attributedSubstringFromRange:(NSRange)range {
     return self.hideRange ? nil : [self.textStorage attributedSubstringFromRange:range];
+}
+- (NSString *)stringFromRange:(NSRange)range actualRange:(NSRangePointer)actual {
+    NSString *document=self.string;
+    if(self.simulateEmptyParagraph && self.hasMarkedText && NSIntersectionRange(range,self.markedRange).length)
+        return nil;
+    if(self.simulateEmptyParagraph && !self.hasMarkedText) {
+        NSUInteger count=document.length?self.committedLayoutBreaks:1;
+        document=[document stringByPaddingToLength:document.length+count withString:@"\n" startingAtIndex:0];
+    }
+    if(self.hideRange || NSMaxRange(range)>document.length) return nil;
+    *actual=range;
+    return [document substringWithRange:range];
 }
 - (NSDictionary *)attributesForCharacterIndex:(NSUInteger)index lineHeightRectangle:(NSRect *)rect {
     (void)index;
@@ -24,6 +43,7 @@
 }
 // IMK and NSTextInputClient use different selector names for this method.
 - (void)setMarkedText:(id)text selectionRange:(NSRange)selection replacementRange:(NSRange)range {
+    if([text length]) self.staleInitialCaret=NO;
     [super setMarkedText:text selectedRange:selection replacementRange:range];
 }
 - (void)insertText:(id)text replacementRange:(NSRange)range {
@@ -119,6 +139,53 @@ int main(int argc, char **argv) { @autoreleasepool {
     check([field.string isEqual:changed] && !session.panel.visible,"same-length edit to the right of an unchanged caret");
     blank(); effort(session,field); field.hideRange=YES; [session selectCandidate:0];
     check([field.string isEqual:@"努力"] && !session.panel.visible,"unreadable document");
+    field.reportZeroLength=YES;
+    blank(); effort(session,field); [session selectCandidate:0]; [session selectCandidate:0];
+    check([field.string isEqual:@"努力学习方法"],"successive choices with no reported length");
+    blank(); effort(session,field);
+    field.string=@"改写"; field.selectedRange=NSMakeRange(2,0); [session selectCandidate:0];
+    check([field.string isEqual:@"改写"] && !session.panel.visible,"rewritten anchor with no reported length");
+    blank(); effort(session,field);
+    field.string=@"努力尾"; field.selectedRange=NSMakeRange(2,0); [session selectCandidate:0];
+    check([field.string isEqual:@"努力尾"] && !session.panel.visible,"new text beyond the previous right edge");
+    blank(); field.string=@"记录\n甲😀乙"; field.selectedRange=NSMakeRange(3,0);
+    letters(session,@"nuli"); key(session,@" ",kVK_Space); [session selectCandidate:0];
+    check([field.string isEqual:@"记录\n努力学习甲😀乙"],"right context in an editor rejecting overlong requests");
+    field.string=@"记录\n努力学习乙😀甲"; field.selectedRange=NSMakeRange(7,0); [session selectCandidate:0];
+    check([field.string isEqual:@"记录\n努力学习乙😀甲"] && !session.panel.visible,"rewritten right context");
+    blank(); effort(session,field); field.hideRange=YES; [session selectCandidate:0];
+    check([field.string isEqual:@"努力"] && !session.panel.visible,"no range readback and no reported length");
+    field.simulateEmptyParagraph=YES;
+    auto settle=[] { [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.10]]; };
+    blank(); field.staleInitialCaret=YES; effort(session,field); settle();
+    [session selectCandidate:0]; [session selectCandidate:0];
+    check([field.string isEqual:@"努力学习方法"],"new editor acquires its true empty-document caret during composition");
+    blank(); field.string=@"甲"; field.selectedRange=NSMakeRange(1,0); field.staleInitialCaret=YES;
+    letters(session,@"nuli"); key(session,@" ",kVK_Space); settle(); [session selectCandidate:0];
+    check([field.string isEqual:@"甲努力"] && !session.panel.visible,"a missing prefix cannot be reconstructed in the middle");
+    for(NSUInteger finalBreaks : {0u,2u}) {
+        field.committedLayoutBreaks=finalBreaks;
+        blank(); effort(session,field);
+        check(!session.panel.visible,"the empty paragraph has not confirmed its final layout yet");
+        settle(); [session selectCandidate:0]; [session selectCandidate:0];
+        check([field.string isEqual:@"努力学习方法"],"choices after the host settles its empty paragraph");
+        field.committedLayoutBreaks=1; [session selectCandidate:0];
+        check([field.string isEqual:@"努力学习方法"] && !session.panel.visible,"right edge frozen after publication");
+    }
+    blank(); effort(session,field);
+    field.string=@"努力尾"; field.selectedRange=NSMakeRange(2,0); settle();
+    check(!session.panel.visible,"unrelated text to the right while waiting for the host");
+    field.committedLayoutBreaks=3;
+    blank(); effort(session,field); settle();
+    check(!session.panel.visible,"three trailing line breaks exceed the empty-paragraph exception");
+    field.committedLayoutBreaks=0;
+    blank(); effort(session,field);
+    [session deactivate]; [session activate:field]; settle(); [session selectCandidate:0];
+    check([field.string isEqual:@"努力"] && !session.panel.visible,"returning to the field discards its pending observation");
+    blank(); effort(session,field); letters(session,@"mingtian"); key(session,@" ",kVK_Space); settle();
+    check([field.string isEqual:@"努力明天"],"ordinary typing cancels the deferred observation");
+    field.simulateEmptyParagraph=NO;
+    field.reportZeroLength=NO;
     blank(); effort(session,field); check(key(session,@"\x1b",kVK_Escape) && !session.panel.visible,"passive Escape");
     blank(); effort(session,field); check(!key(session,@"1",kVK_ANSI_1) && !session.panel.visible,"passive digit");
     blank(); effort(session,field);
