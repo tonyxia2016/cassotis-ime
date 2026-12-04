@@ -159,11 +159,38 @@ class CommandKeyboardController: UIInputViewController {
     }
   }
   private var afterChoice: [() -> Void] = []
-  private var knownDocument: String?
-  private var knownBody: String?
+  // Capture both sides before the first marked character. Notes keeps the
+  // preceding paragraph and its newline in the same text input document.
+  private struct PredictionField {
+    let document: String
+    var before: String
+    let after: String
+    // Notes varies the number of preceding sentences it exposes. Retain the
+    // longest known prefix and the shortest one confirmed by the editor.
+    var visibleBefore: String
+    var committed = ""
+
+    func precedingText(in left: String, body: String) -> Substring? {
+      guard left.hasSuffix(body) else { return nil }
+      let preceding = left.dropLast(body.count)
+      return before.hasSuffix(preceding) ? preceding : nil
+    }
+
+    func isProjectedStart(_ proxy: UITextDocumentProxy, body: String) -> Bool {
+      guard (proxy.documentContextBeforeInput ?? "").isEmpty else { return false }
+      let right = proxy.documentContextAfterInput ?? ""
+      let whole = before + body + after
+      if right == whole { return true }
+      // At the projected start, Notes can expose only the first paragraph.
+      // An empty first paragraph also reports an empty document at that point.
+      guard let newline = whole.firstIndex(where: \.isNewline) else { return false }
+      return right == whole[..<newline] && (!right.isEmpty || !proxy.hasText)
+    }
+  }
+  private var predictionField: PredictionField?
   private var predictionMutating = false
-  // The first key can arrive before the engine has read its preference. Keep
-  // the empty-field baseline until that read, so an upgrade also works on the first word.
+  // The first key can arrive before the engine has read its preference.
+  // Capture its field before composition so the first word can start a chain.
   private static var predictionEnabled: Bool?
   var showingPrediction: Bool { lastResult.predictionMode == 2 }
 
@@ -180,13 +207,45 @@ class CommandKeyboardController: UIInputViewController {
     return id.uuidString
   }
 
+  private func capturePredictionField() -> PredictionField? {
+    let proxy = textDocumentProxy
+    guard let id = predictionDocumentID(), (proxy.selectedText ?? "").isEmpty else { return nil }
+    let before = proxy.documentContextBeforeInput ?? ""
+    let after = proxy.documentContextAfterInput ?? ""
+    guard !proxy.hasText || !before.isEmpty || !after.isEmpty else { return nil }
+    let blankLine = (before.isEmpty || before.last?.isNewline == true)
+      && (after.isEmpty || after.first?.isNewline == true)
+    guard blankLine || before.utf16.count + after.utf16.count <= Self.predictionContextLimit else { return nil }
+    return PredictionField(document: id, before: before, after: after, visibleBefore: before)
+  }
+
   private func positionMatches(_ body: String) -> Bool {
-    guard body.utf16.count <= Self.predictionContextLimit, let id = knownDocument, id == predictionDocumentID(),
-      (textDocumentProxy.selectedText ?? "").isEmpty else { return false }
-    if body.isEmpty { return !textDocumentProxy.hasText }
-    // A proven-empty field followed only by our own writes has a known right boundary.
-    return textDocumentProxy.documentContextBeforeInput == body
-      && (textDocumentProxy.documentContextAfterInput ?? "").isEmpty
+    let proxy = textDocumentProxy
+    guard body.utf16.count <= Self.predictionContextLimit, let field = predictionField,
+      field.document == predictionDocumentID(), (proxy.selectedText ?? "").isEmpty else { return false }
+    guard (proxy.documentContextAfterInput ?? "") == field.after,
+      let preceding = field.precedingText(in: proxy.documentContextBeforeInput ?? "", body: body),
+      preceding.hasSuffix(field.visibleBefore) else { return false }
+    return !field.before.isEmpty || !body.isEmpty || !field.after.isEmpty || !proxy.hasText
+  }
+
+  private func observeCommittedPosition(_ body: String, hostReply: Bool = false) -> Bool {
+    if positionMatches(body) { return true }
+    let proxy = textDocumentProxy
+    guard !body.isEmpty, let field = predictionField, field.before.last?.isNewline == true,
+      field.document == predictionDocumentID(), (proxy.selectedText ?? "").isEmpty,
+      (proxy.documentContextAfterInput ?? "") == field.after,
+      let left = proxy.documentContextBeforeInput, left.hasSuffix(body) else { return false }
+    let prefix = left.dropLast(body.count)
+    if field.visibleBefore.hasSuffix(prefix) {
+      if hostReply { predictionField?.visibleBefore = String(prefix) }
+      return true
+    }
+    // Switching keyboards on an empty line can initially expose only the
+    // newline. After our next write Notes may reveal complete earlier lines.
+    guard prefix.hasSuffix(field.before) else { return false }
+    if hostReply { predictionField?.before = String(prefix) }
+    return true
   }
 
   private func cancelToken(_ token: UInt64) {
@@ -210,8 +269,7 @@ class CommandKeyboardController: UIInputViewController {
     sample = nil
     hidePrediction()
     predictionEpoch &+= 1
-    knownDocument = nil
-    knownBody = nil
+    predictionField = nil
     finishChoice()
   }
 
@@ -241,12 +299,9 @@ class CommandKeyboardController: UIInputViewController {
     sample = nil
     inputSequence &+= 1
     hidePrediction()
-    if Self.predictionEnabled != false && preedit.isEmpty {
-      if let body = knownBody, !positionMatches(body) { knownBody = nil }
-      if knownBody == nil && !textDocumentProxy.hasText, let id = predictionDocumentID() {
-        knownDocument = id
-        knownBody = ""
-      }
+    if Self.predictionEnabled != false && preedit.isEmpty && speculations.isEmpty {
+      if let field = predictionField, !positionMatches(field.committed) { predictionField = nil }
+      if predictionField == nil { predictionField = capturePredictionField() }
     }
     return inputSequence
   }
@@ -254,8 +309,9 @@ class CommandKeyboardController: UIInputViewController {
   private func checkPredictionPosition() {
     guard !predictionMutating, predictionToken != 0 || pendingChoice != 0 else { return }
     // While UIKit awaits the host, the proxy can temporarily project the requested cursor move.
-    if (sample != nil || appendAfterHostRefresh != nil) && knownDocument == predictionDocumentID() { return }
-    if let body = knownBody, positionMatches(body) { return }
+    if (sample != nil || appendAfterHostRefresh != nil),
+      let field = predictionField, field.document == predictionDocumentID() { return }
+    if let field = predictionField, positionMatches(field.committed) { return }
     abandonPrediction()
   }
 
@@ -264,9 +320,8 @@ class CommandKeyboardController: UIInputViewController {
     if !predictionMutating, let sample {
       guard !sample.sawWill else { abandonPrediction(); return }
       sample.sawWill = true
-      if sample.replies == 0 {
-        sample.sawProjectedStart = (textDocumentProxy.documentContextBeforeInput ?? "").isEmpty
-          && textDocumentProxy.documentContextAfterInput == sample.body
+      if sample.replies == 0, let field = predictionField {
+        sample.sawProjectedStart = field.isProjectedStart(textDocumentProxy, body: sample.body)
       }
       return
     }
@@ -292,7 +347,8 @@ class CommandKeyboardController: UIInputViewController {
       sample.sawWill = false
       sample.replies += 1
       let count = sample.replies
-      if count >= 2 || !positionMatches(sample.body) {
+      let matches = observeCommittedPosition(sample.body, hostReply: true)
+      if count >= 2 || !matches {
         // Some hosts return the UI's pre-commit snapshot before the page replies.
         hostReplies = .deferred
       }
@@ -304,7 +360,7 @@ class CommandKeyboardController: UIInputViewController {
     }
     if !predictionMutating, let append = appendAfterHostRefresh {
       // UIKit can still expose the previous snapshot in textWillChange.
-      guard refreshWillChange, let body = knownBody, positionMatches(body) else {
+      guard refreshWillChange, let field = predictionField, positionMatches(field.committed) else {
         abandonPrediction()
         return
       }
@@ -349,7 +405,7 @@ class CommandKeyboardController: UIInputViewController {
   }
 
   private func sampleHost(body: String, retry: Bool = true, completion: @escaping () -> Void) {
-    guard let doc = knownDocument, doc == predictionDocumentID() else { return }
+    guard let doc = predictionField?.document, doc == predictionDocumentID() else { return }
     if sampledDocument != doc {
       sampledDocument = doc
       hostReplies = .unknown
@@ -378,8 +434,8 @@ class CommandKeyboardController: UIInputViewController {
 
   private func observe(_ result: CassotisKeyResult, sequence: UInt64, retry: Bool = true) {
     guard Self.predictionEnabled == true, sequence == inputSequence, predictionToken == result.predictionToken,
-      let body = knownBody else { return }
-    guard positionMatches(body) else {
+      let body = predictionField?.committed else { return }
+    guard observeCommittedPosition(body) else {
       if retry {
         DispatchQueue.main.async { self.observe(result, sequence: sequence, retry: false) }
       } else { abandonPrediction() }
@@ -391,9 +447,12 @@ class CommandKeyboardController: UIInputViewController {
       let list = Self.engine.observePrediction(token, epoch: epoch, sequence: sequence, leftText: body)
       DispatchQueue.main.async {
         guard self.predictionEpoch == epoch, self.predictionToken == token, self.inputSequence == sequence,
-          self.positionMatches(body) else { return }
+          self.observeCommittedPosition(body) else { return }
         guard list.predictionMode == 2 else { self.hidePrediction(); return }
-        if self.sampledDocument == self.knownDocument && self.hostReplies == .single {
+        // With surrounding text, the proxy can still show our optimistic
+        // insertion until the editor replies with its new paragraph window.
+        if let field = self.predictionField, field.before.isEmpty && field.after.isEmpty,
+          self.sampledDocument == field.document && self.hostReplies == .single {
           self.publishPrediction(list, observedAt: observedAt)
           return
         }
@@ -422,7 +481,7 @@ class CommandKeyboardController: UIInputViewController {
 
   private func choosePrediction(_ index: Int) {
     guard pendingChoice == 0, showingPrediction, shownCandidates.indices.contains(index),
-      let body = knownBody, positionMatches(body) else { abandonPrediction(); return }
+      let body = predictionField?.committed, positionMatches(body) else { abandonPrediction(); return }
     let item = shownCandidates[index], token = lastResult.predictionToken, revision = lastResult.revision
     let epoch = predictionEpoch
     inputSequence &+= 1
@@ -467,13 +526,13 @@ class CommandKeyboardController: UIInputViewController {
   private func appendConfirmedPrediction(_ choice: CassotisKeyResult, after body: String, sequence: UInt64) {
     let token = pendingChoice
     predictionMutating = true
-    knownBody = body + choice.commit
+    predictionField?.committed = body + choice.commit
     textDocumentProxy.insertText(choice.commit)
     predictionMutating = false
     documentDidChange()
     observe(choice, sequence: sequence)
     // Keep a following key behind this write until the host can be read back.
-    if knownBody.map(positionMatches) == true { finishChoice() }
+    if predictionField.map({ positionMatches($0.committed) }) == true { finishChoice() }
     else { DispatchQueue.main.async { if self.pendingChoice == token { self.finishChoice() } } }
   }
 
@@ -1038,13 +1097,14 @@ class CommandKeyboardController: UIInputViewController {
       predictionMutating = false
       documentDidChange()
       if Self.predictionEnabled == true, result.predictionMode == 1, let sequence, sequence == inputSequence,
-        let body = knownBody, knownDocument == predictionDocumentID(), (body + result.commit).utf16.count <= Self.predictionContextLimit {
-        knownBody = body + result.commit
+        let field = predictionField, field.document == predictionDocumentID(),
+        (field.committed + result.commit).utf16.count <= Self.predictionContextLimit {
+        predictionField?.committed = field.committed + result.commit
         predictionToken = result.predictionToken
         observe(result, sequence: sequence)
       } else {
         cancelToken(result.predictionToken)
-        knownBody = nil
+        predictionField = nil
       }
     }
   }
@@ -1441,7 +1501,14 @@ class CommandKeyboardController: UIInputViewController {
       }
       if debug { Self.engine.setDebugMode(true) }
       if options["lm"] != "0" { _ = Self.engine.wait(forModel: 180_000) }
-      DispatchQueue.main.async { step(0) }
+      DispatchQueue.main.async {
+        if options["hostedit"]?.hasPrefix("note-") == true {
+          // Removing the in-band test command can leave a cached empty paragraph.
+          // Read the fixture's real insertion point before replaying its first key.
+          self.requestHostContext()
+          DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(120)) { step(0) }
+        } else { step(0) }
+      }
     }
   }
 

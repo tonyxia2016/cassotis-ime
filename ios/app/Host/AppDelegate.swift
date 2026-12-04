@@ -140,6 +140,10 @@ final class HostViewController: UIViewController, UITextViewDelegate, WKNavigati
   private var predictionProbe: String?
   private var probeStarted = false
   private var webCommand: String?
+  private static let notePrefix = "原有标题\n"
+  private var noteSuffix: String {
+    predictionProbe == "note-right" ? "右侧原文\n后续正文" : "\n后续正文"
+  }
 
   override func viewWillAppear(_ animated: Bool) {
     super.viewWillAppear(animated)
@@ -314,7 +318,11 @@ final class HostViewController: UIViewController, UITextViewDelegate, WKNavigati
       self.command = nil
       status.text = "运行中：\(command)"
       UIApplication.shared.isIdleTimerDisabled = true  // a 30 minute run must not lock the phone
-      activeField.text = "@@run \(command)@@"
+      let run = "@@run \(command)@@"
+      if predictionProbe?.hasPrefix("note-") == true {
+        activeField.text = Self.notePrefix + run + noteSuffix
+        activeField.selectedRange = NSRange(location: (Self.notePrefix + run).utf16.count, length: 0)
+      } else { activeField.text = run }
       activeField.becomeFirstResponder()
     } else {
       activeField.becomeFirstResponder()
@@ -429,7 +437,10 @@ final class HostViewController: UIViewController, UITextViewDelegate, WKNavigati
   // commits, then taps the old slot after 600 ms. Read the actual UITextViews
   // after that tap and before the extension emits its ordinary report.
   private func probePredictionEdit(_ field: UITextView, edit: String) {
-    guard !probeStarted, field === activeField, field.text == "努力" else { return }
+    let inNote = edit.hasPrefix("note-")
+    let suffix = inNote ? noteSuffix : ""
+    let anchor = inNote ? Self.notePrefix + "努力" + suffix : "努力"
+    guard !probeStarted, field === activeField, field.text == anchor else { return }
     probeStarted = true
     let other = field === textView ? swiftUIView : textView
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
@@ -439,7 +450,16 @@ final class HostViewController: UIViewController, UITextViewDelegate, WKNavigati
         other.text = "努力"
         other.becomeFirstResponder()
       case "selection": field.selectedRange = NSRange(location: 0, length: 1)
-      case "unchanged", "chain", "manual": break
+      case "unchanged", "chain", "manual", "note-chain", "note-manual": break
+      case "note-left", "note-right", "note-anchor", "note-hidden-right":
+        let (original, replacement): (String, String)
+        switch edit {
+        case "note-left": (original, replacement) = ("原有标题", "已改标题")
+        case "note-right": (original, replacement) = ("右侧原文", "右侧改写")
+        case "note-anchor": (original, replacement) = ("努力", "改动")
+        default: (original, replacement) = ("后续正文", "已改正文")
+        }
+        field.textStorage.replaceCharacters(in: (anchor as NSString).range(of: original), with: replacement)
       case "busy":
         // Stall just the fixture's main thread across the tap and its 100 ms deadline.
         // The keyboard extension processes the tap in a separate process.
@@ -493,17 +513,26 @@ final class HostViewController: UIViewController, UITextViewDelegate, WKNavigati
         case "chain": (expectedText, delay) = ("努力学习方法", 1.25)
         case "manual": (expectedText, delay) = ("努力明天", 5.45)
         case "retype": (expectedText, delay) = ("改动明天", 5.45)
+        case "note-chain": (expectedText, delay) = (Self.notePrefix + "努力学习方法" + suffix, 1.25)
+        case "note-manual": (expectedText, delay) = (Self.notePrefix + "努力明天" + suffix, 5.45)
         default: (expectedText, delay) = (before[0], 0.65)
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
           let after = [field.text ?? "", other.text ?? ""]
-          let expectedRange = expectedText == before[0] ? beforeRange : NSRange(location: expectedText.utf16.count, length: 0)
+          // An unreported edit beyond the proxy's paragraph can leave the
+          // original insertion point valid. Accept only an exact append there.
+          var expected = expectedText
+          if edit == "note-hidden-right", after[0] != before[0] {
+            expected = (before[0] as NSString).replacingCharacters(in: beforeRange, with: "学习")
+          }
+          let end = expected.utf16.count - suffix.utf16.count
+          let expectedRange = expected == before[0] ? beforeRange : NSRange(location: end, length: 0)
           let afterRange = field.selectedRange
           let report: [String: Any] = ["host_edit": edit, "before_tap": before, "after_tap": after,
             "other_focused": other.isFirstResponder, "selection_length": afterRange.length,
             "before_selection": [beforeRange.location, beforeRange.length],
             "after_selection": [afterRange.location, afterRange.length],
-            "unexpected_writes": after == [expectedText, before[1]] ? 0 : 1,
+            "unexpected_writes": after == [expected, before[1]] ? 0 : 1,
             "unexpected_selection_changes": afterRange == expectedRange && other.selectedRange == otherRange ? 0 : 1]
           if let data = try? JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]),
             let json = String(data: data, encoding: .utf8) { self.save(json) }
