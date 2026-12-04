@@ -135,12 +135,13 @@ class CommandKeyboardController: UIInputViewController {
   private var knownDocument: String?
   private var knownBody: String?
   private var predictionMutating = false
-  private var predictionEnabled = UserDefaults.standard.bool(forKey: "cassotis.prediction.enabled")
+  // The first key can arrive before the engine has read its preference. Keep
+  // the empty-field baseline until that read, so an upgrade also works on the first word.
+  private static var predictionEnabled: Bool?
   var showingPrediction: Bool { lastResult.predictionMode == 2 }
 
-  func rememberPredictionSetting(_ on: Bool) {
-    predictionEnabled = on
-    UserDefaults.standard.set(on, forKey: "cassotis.prediction.enabled")
+  func updatePredictionSetting(_ on: Bool) {
+    Self.predictionEnabled = on
     if !on { abandonPrediction() }
   }
 
@@ -207,7 +208,7 @@ class CommandKeyboardController: UIInputViewController {
   private func beginPredictionInput() -> UInt64 {
     inputSequence &+= 1
     hidePrediction()
-    if predictionEnabled && preedit.isEmpty {
+    if Self.predictionEnabled != false && preedit.isEmpty {
       if let body = knownBody, !positionMatches(body) { knownBody = nil }
       if knownBody == nil && !textDocumentProxy.hasText, let id = predictionDocumentID() {
         knownDocument = id
@@ -248,7 +249,7 @@ class CommandKeyboardController: UIInputViewController {
   }
 
   private func observe(_ result: CassotisKeyResult, sequence: UInt64, retry: Bool = true) {
-    guard predictionEnabled, sequence == inputSequence, predictionToken == result.predictionToken,
+    guard Self.predictionEnabled == true, sequence == inputSequence, predictionToken == result.predictionToken,
       let body = knownBody else { return }
     guard positionMatches(body) else {
       if retry {
@@ -423,7 +424,7 @@ class CommandKeyboardController: UIInputViewController {
       }
       Self.engineState = 2
       if let settings = Self.engine.settings() {
-        DispatchQueue.main.async { self.rememberPredictionSetting(settings.predictionEnabled) }
+        DispatchQueue.main.async { self.updatePredictionSetting(settings.predictionEnabled) }
       }
       if learning { DispatchQueue.main.async { self.learningDictionaryOpened() } }
       if mode != 0 { Self.engine.setInputMode(Int32(mode)) }
@@ -878,7 +879,7 @@ class CommandKeyboardController: UIInputViewController {
     if !result.commit.isEmpty {
       predictionMutating = false
       documentDidChange()
-      if predictionEnabled, result.predictionMode == 1, let sequence, sequence == inputSequence,
+      if Self.predictionEnabled == true, result.predictionMode == 1, let sequence, sequence == inputSequence,
         let body = knownBody, knownDocument == predictionDocumentID(), (body + result.commit).utf16.count <= 64 {
         knownBody = body + result.commit
         predictionToken = result.predictionToken
@@ -1254,12 +1255,12 @@ class CommandKeyboardController: UIInputViewController {
           report["settings"] = [
             "full_width": s.fullWidth,
             "chinese_punctuation": s.chinesePunctuation, "auto_english": s.autoEnglish,
-            "scheme": s.scheme, "fuzzy_rules": s.fuzzyRules,
+            "scheme": s.scheme, "fuzzy_rules": s.fuzzyRules, "prediction_enabled": s.predictionEnabled,
           ]
         }
         if let previousPredictionSettings {
           _ = Self.engine.applySettings(previousPredictionSettings)
-          DispatchQueue.main.async { self.rememberPredictionSetting(previousPredictionSettings.predictionEnabled) }
+          DispatchQueue.main.async { self.updatePredictionSetting(previousPredictionSettings.predictionEnabled) }
         }
         DispatchQueue.main.async {
           let data = (try? JSONSerialization.data(withJSONObject: report, options: [.sortedKeys])) ?? Data()
@@ -1278,7 +1279,7 @@ class CommandKeyboardController: UIInputViewController {
         settings.predictionEnabled = override == "1"
         if let scheme = Int32(options["scheme"] ?? ""), (0...6).contains(scheme) { settings.scheme = scheme }
         _ = Self.engine.applySettings(settings)
-        DispatchQueue.main.async { self.rememberPredictionSetting(settings.predictionEnabled) }
+        DispatchQueue.main.async { self.updatePredictionSetting(settings.predictionEnabled) }
       }
       if debug { Self.engine.setDebugMode(true) }
       if options["lm"] != "0" { _ = Self.engine.wait(forModel: 180_000) }

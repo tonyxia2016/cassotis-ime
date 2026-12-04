@@ -10,8 +10,8 @@ logs="$root/build/$arch/logs"
 mkdir -p "$bin" "$units" "$logs"
 # Preserve the Double arithmetic of the upstream Delphi ranking features.
 args=("-P$cpu" -Mdelphiunicode -FcUTF8 -CF64 -vm2091 -vm4110 -O2 -g -gl -Si -vewnhibq "-FE$bin" "-FU$units")
-# Enabled by default only in a build that has passed the release gates.
-if [[ "${CASSOTIS_PREDICTION_DEFAULT_ON:-0}" == 1 ]]; then args+=(-dCASSOTIS_PREDICTION_DEFAULT_ON); fi
+# An opt-out build changes the fallback for users without a saved choice.
+if [[ "${CASSOTIS_PREDICTION_DEFAULT_ON:-1}" == 0 ]]; then args+=(-dCASSOTIS_PREDICTION_DEFAULT_OFF); fi
 for dir in common engine dictionary ipc service host; do args+=("-Fu$root/src/$dir"); done
 options_stamp="$(printf '%s\n' "$fpc" "${args[@]}" | shasum -a 256 | cut -d ' ' -f 1)"
 if [[ ! -f "$units/.compiler-options" ]] || [[ "$(cat "$units/.compiler-options")" != "$options_stamp" ]]; then

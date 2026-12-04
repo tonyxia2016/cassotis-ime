@@ -42,7 +42,7 @@ extension KeyboardViewController {
       s.inputMode = Int32(rememberedMode)
       s.fullWidth = saved["fullWidth"] == 1
       s.chinesePunctuation = (saved["chinesePunctuation"] ?? 1) == 1
-      s.predictionEnabled = saved["prediction"] == 1
+      s.predictionEnabled = (saved["prediction"] ?? 1) == 1
       s.autoEnglish = (saved["autoEnglish"] ?? 1) == 1
       s.scheme = Int32(saved["scheme"] ?? 0)
       s.fuzzyRules = UInt32(saved["fuzzyRules"] ?? 0)
@@ -69,8 +69,7 @@ extension KeyboardViewController {
   /// Fills the settings panel: what the keyboard saw last at once, then the engine's.
   func refreshSettings() {
     settingsPanel?.show(Self.savedSettings, phrases: Self.savedPhraseCount, note: phraseNote)
-    guard engineIsOpen else { return }
-    Self.thread.run {
+    withEngine {
       guard let settings = Self.engine.settings() else { return }
       let phrases = Self.engine.phraseCount()
       DispatchQueue.main.async {
@@ -122,7 +121,7 @@ extension KeyboardViewController {
       _ = Self.engine.applySettings(s)
       let applied = Self.engine.settings() ?? s
       DispatchQueue.main.async {
-        self.rememberPredictionSetting(applied.predictionEnabled)
+        self.updatePredictionSetting(applied.predictionEnabled)
         Self.savedSettings = applied
         if applied.inputMode != mode {
           Self.rememberedMode = Int(applied.inputMode)

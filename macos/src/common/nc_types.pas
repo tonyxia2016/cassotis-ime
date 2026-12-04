@@ -535,7 +535,7 @@ begin
     value.decimal_period_after_digit := True;
     value.punctuation_ascii_symbols := c_markdown_punctuation_ascii_symbols;
     value.auto_english := True;
-    {$ifdef CASSOTIS_PREDICTION_DEFAULT_ON}
+    {$ifndef CASSOTIS_PREDICTION_DEFAULT_OFF}
     value.prediction_enabled := True;
     {$endif}
     value.candidate_page_size := c_default_candidate_page_size;

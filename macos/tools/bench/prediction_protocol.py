@@ -98,10 +98,11 @@ def learning_rows(database):
         return list(db.iterdump())
 
 
-def verify(current, old, other, database):
+def verify(current, old, other, database, expected_default):
     assert current.call(3, b"hello") == b"hello"
     assert current.call(3, PROBE) == b"CASA" + PROBE[4:]
     state = partial(current)
+    assert state[-2] == expected_default, "unexpected prediction default in a fresh dictionary"
     phrases = struct.pack("<I", 1) + string("ppcs") + string("协议测试")
     current.call(13, state[:-2] + bytes((1, 1)) + phrases)
     assert current.call(12).endswith(phrases)
@@ -187,6 +188,8 @@ def main():
     mode.add_argument("--engine", type=Path)
     mode.add_argument("--embedded", type=Path, help="macOS dylib linked from the iOS embedded engine")
     parser.add_argument("dictionary", type=Path)
+    parser.add_argument("--expect-default", type=int, choices=(0, 1), default=1,
+                        help="expected preference in a fresh user dictionary")
     args = parser.parse_args()
     dictionary = args.dictionary.resolve()
     resources = Path(__file__).resolve().parents[2] / "data"
@@ -219,7 +222,7 @@ def main():
                     current.call(3, PROBE)
                     assert partial(current)[-2] == 0
                 else:
-                    verify(current, old, other, database)
+                    verify(current, old, other, database, args.expect_default)
     print("PASS: negotiation, settings, stale actions, repeated receipts, learning and restart")
 
 
