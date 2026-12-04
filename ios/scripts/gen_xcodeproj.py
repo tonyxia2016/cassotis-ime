@@ -28,7 +28,7 @@ keyboard = ["KeyboardSwiftUI/" + name for name in (
 targets = {
     "host": dict(
         name="CassotisPOC", ext="app", ptype="com.apple.product-type.application",
-        sources=["Host/AppDelegate.swift"] + bridge + sync, resources=[],
+        sources=["Host/AppDelegate.swift"] + bridge + sync, resources=["Host/PredictionField.html"],
         links=["-framework", "CloudKit"],
         bundle="$(CASSOTIS_HOST_ID)", plist="Host/Info.plist",
         header="Host/Host-Bridging-Header.h"),
@@ -47,7 +47,7 @@ targets = {
         header="KeyboardSwiftUI/Keyboard-Bridging-Header.h"),
 }
 TYPES = {"swift": "sourcecode.swift", "mm": "sourcecode.cpp.objcpp", "cpp": "sourcecode.cpp.cpp",
-         "db": "file", "sql": "text", "tsv": "text", "share": "folder"}
+         "db": "file", "sql": "text", "tsv": "text", "html": "text.html", "share": "folder"}
 
 files = []
 for t in targets.values():

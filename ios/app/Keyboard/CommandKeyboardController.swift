@@ -127,10 +127,37 @@ class CommandKeyboardController: UIInputViewController {
   /// The list on screen: the result's candidates, then what scrolling read.
   private(set) var shownCandidates: [String] = []
   private(set) var candidateGeneration = 0
+  private static let predictionContextLimit = 64
   private var predictionEpoch: UInt64 = 1
   private var inputSequence: UInt64 = 1
   private var predictionToken: UInt64 = 0
   private var pendingChoice: UInt64 = 0
+  private var appendAfterHostRefresh: (() -> Void)?
+  private var refreshWillChange = false
+  private var refreshReplies = 0
+  private var confirmingSingleReply = false
+  // A web editor has a UI process and a page process. Its first reply can be
+  // the UI process's old context; qualify the active document before a choice.
+  private var sampledDocument: String?
+  private enum HostReplyPattern { case unknown, single, deferred }
+  private var hostReplies: HostReplyPattern = .unknown
+  private var sample: ContextSample?
+  private final class ContextSample {
+    let document: String
+    let body: String
+    let mayRetry: Bool
+    let completion: () -> Void
+    var sawWill = false
+    var sawProjectedStart = false
+    var replies = 0
+
+    init(document: String, body: String, mayRetry: Bool, completion: @escaping () -> Void) {
+      self.document = document
+      self.body = body
+      self.mayRetry = mayRetry
+      self.completion = completion
+    }
+  }
   private var afterChoice: [() -> Void] = []
   private var knownDocument: String?
   private var knownBody: String?
@@ -154,7 +181,7 @@ class CommandKeyboardController: UIInputViewController {
   }
 
   private func positionMatches(_ body: String) -> Bool {
-    guard body.utf16.count <= 64, let id = knownDocument, id == predictionDocumentID(),
+    guard body.utf16.count <= Self.predictionContextLimit, let id = knownDocument, id == predictionDocumentID(),
       (textDocumentProxy.selectedText ?? "").isEmpty else { return false }
     if body.isEmpty { return !textDocumentProxy.hasText }
     // A proven-empty field followed only by our own writes has a known right boundary.
@@ -180,6 +207,7 @@ class CommandKeyboardController: UIInputViewController {
   }
 
   func abandonPrediction() {
+    sample = nil
     hidePrediction()
     predictionEpoch &+= 1
     knownDocument = nil
@@ -188,6 +216,10 @@ class CommandKeyboardController: UIInputViewController {
   }
 
   private func finishChoice() {
+    appendAfterHostRefresh = nil
+    refreshWillChange = false
+    refreshReplies = 0
+    confirmingSingleReply = false
     pendingChoice = 0
     let events = afterChoice
     afterChoice.removeAll()
@@ -206,6 +238,7 @@ class CommandKeyboardController: UIInputViewController {
 
   @discardableResult
   private func beginPredictionInput() -> UInt64 {
+    sample = nil
     inputSequence &+= 1
     hidePrediction()
     if Self.predictionEnabled != false && preedit.isEmpty {
@@ -220,12 +253,27 @@ class CommandKeyboardController: UIInputViewController {
 
   private func checkPredictionPosition() {
     guard !predictionMutating, predictionToken != 0 || pendingChoice != 0 else { return }
+    // While UIKit awaits the host, the proxy can temporarily project the requested cursor move.
+    if (sample != nil || appendAfterHostRefresh != nil) && knownDocument == predictionDocumentID() { return }
     if let body = knownBody, positionMatches(body) { return }
     abandonPrediction()
   }
 
   override func textWillChange(_ textInput: UITextInput?) {
     super.textWillChange(textInput)
+    if !predictionMutating, let sample {
+      guard !sample.sawWill else { abandonPrediction(); return }
+      sample.sawWill = true
+      if sample.replies == 0 {
+        sample.sawProjectedStart = (textDocumentProxy.documentContextBeforeInput ?? "").isEmpty
+          && textDocumentProxy.documentContextAfterInput == sample.body
+      }
+      return
+    }
+    if !predictionMutating, appendAfterHostRefresh != nil {
+      if refreshWillChange { abandonPrediction() } else { refreshWillChange = true }
+      return
+    }
     // At "will change" the proxy can still report the old, perfectly matching
     // text. A published list must be invalidated before an external edit.
     if !predictionMutating && (showingPrediction || pendingChoice != 0) { abandonPrediction() }
@@ -233,19 +281,99 @@ class CommandKeyboardController: UIInputViewController {
 
   override func selectionWillChange(_ textInput: UITextInput?) {
     super.selectionWillChange(textInput)
-    if !predictionMutating && (showingPrediction || pendingChoice != 0) { abandonPrediction() }
+    if !predictionMutating && (showingPrediction || pendingChoice != 0 || sample != nil) { abandonPrediction() }
   }
 
   override func textDidChange(_ textInput: UITextInput?) {
     super.textDidChange(textInput)
-    if !predictionMutating && showingPrediction { abandonPrediction() }
+    if !predictionMutating, let sample {
+      guard sample.sawWill, sample.document == predictionDocumentID(),
+        (textDocumentProxy.selectedText ?? "").isEmpty else { abandonPrediction(); return }
+      sample.sawWill = false
+      sample.replies += 1
+      let count = sample.replies
+      if count >= 2 || !positionMatches(sample.body) {
+        // Some hosts return the UI's pre-commit snapshot before the page replies.
+        hostReplies = .deferred
+      }
+      let quiet: DispatchTimeInterval = count >= 2 ? .milliseconds(9) : .milliseconds(26)
+      DispatchQueue.main.asyncAfter(deadline: .now() + quiet) { [weak self] in
+        if sample.replies == count { self?.finishSample(sample) }
+      }
+      return
+    }
+    if !predictionMutating, let append = appendAfterHostRefresh {
+      // UIKit can still expose the previous snapshot in textWillChange.
+      guard refreshWillChange, let body = knownBody, positionMatches(body) else {
+        abandonPrediction()
+        return
+      }
+      refreshWillChange = false
+      refreshReplies += 1
+      if hostReplies != .single {
+        guard refreshReplies >= 2 else { return }
+        hostReplies = .deferred
+      } else if !confirmingSingleReply && refreshReplies == 1 {
+        // A single-reply field must independently confirm the same snapshot twice.
+        // Additional replies to the first request reveal a deferred editor.
+        let token = pendingChoice
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(12)) { [weak self] in
+          guard let self, self.pendingChoice == token, self.appendAfterHostRefresh != nil,
+            !self.refreshWillChange, self.refreshReplies == 1 else { return }
+          self.confirmingSingleReply = true
+          self.refreshReplies = 0
+          self.requestHostContext()
+        }
+        return
+      } else if !confirmingSingleReply {
+        hostReplies = .deferred
+      }
+      appendAfterHostRefresh = nil
+      DispatchQueue.main.async(execute: append)
+      return
+    }
+    if !predictionMutating && (showingPrediction || pendingChoice != 0) { abandonPrediction() }
     else { checkPredictionPosition() }
   }
 
   override func selectionDidChange(_ textInput: UITextInput?) {
     super.selectionDidChange(textInput)
-    if !predictionMutating && showingPrediction { abandonPrediction() }
+    if !predictionMutating && (showingPrediction || pendingChoice != 0 || sample != nil) { abandonPrediction() }
     else { checkPredictionPosition() }
+  }
+
+  private func requestHostContext() {
+    // A zero displacement can be answered by the extension's own cached proxy.
+    // Reject an out-of-bounds position even after an unreported long replacement.
+    textDocumentProxy.adjustTextPosition(byCharacterOffset: -Int(Int32.max))
+  }
+
+  private func sampleHost(body: String, retry: Bool = true, completion: @escaping () -> Void) {
+    guard let doc = knownDocument, doc == predictionDocumentID() else { return }
+    if sampledDocument != doc {
+      sampledDocument = doc
+      hostReplies = .unknown
+    }
+    let next = ContextSample(document: doc, body: body, mayRetry: retry, completion: completion)
+    sample = next
+    requestHostContext()
+    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(130)) { [weak self] in
+      guard let self, self.sample === next else { return }
+      self.finishSample(next)
+    }
+  }
+
+  private func finishSample(_ done: ContextSample) {
+    guard sample === done else { return }
+    sample = nil
+    guard done.document == predictionDocumentID(), !done.sawWill else { abandonPrediction(); return }
+    guard done.replies > 0, positionMatches(done.body) else {
+      if done.mayRetry { sampleHost(body: done.body, retry: false, completion: done.completion) }
+      else { abandonPrediction() }
+      return
+    }
+    if hostReplies != .deferred, done.replies == 1, done.sawProjectedStart { hostReplies = .single }
+    done.completion()
   }
 
   private func observe(_ result: CassotisKeyResult, sequence: UInt64, retry: Bool = true) {
@@ -265,14 +393,30 @@ class CommandKeyboardController: UIInputViewController {
         guard self.predictionEpoch == epoch, self.predictionToken == token, self.inputSequence == sequence,
           self.positionMatches(body) else { return }
         guard list.predictionMode == 2 else { self.hidePrediction(); return }
-        self.apply(list)
-        if self.measuring {
-          let now = ProcessInfo.processInfo.systemUptime
-          self.predictionObserveTimes.append((now - observedAt) * 1000)
-          if let tap = self.predictionTapTime { self.predictionDrawTimes.append((now - tap) * 1000) }
-          self.predictionTapTime = nil
+        if self.sampledDocument == self.knownDocument && self.hostReplies == .single {
+          self.publishPrediction(list, observedAt: observedAt)
+          return
+        }
+        // Let the ordinary marked-text commit reach the editor before sampling it.
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(15)) {
+          guard self.predictionEpoch == epoch, self.predictionToken == token, self.inputSequence == sequence else { return }
+          self.sampleHost(body: body) { [weak self] in
+            guard let self, self.predictionEpoch == epoch, self.predictionToken == token,
+              self.inputSequence == sequence, self.positionMatches(body) else { return }
+            self.publishPrediction(list, observedAt: observedAt)
+          }
         }
       }
+    }
+  }
+
+  private func publishPrediction(_ list: CassotisKeyResult, observedAt: Double) {
+    apply(list)
+    if measuring {
+      let now = ProcessInfo.processInfo.systemUptime
+      predictionObserveTimes.append((now - observedAt) * 1000)
+      if let tap = predictionTapTime { predictionDrawTimes.append((now - tap) * 1000) }
+      predictionTapTime = nil
     }
   }
 
@@ -290,7 +434,7 @@ class CommandKeyboardController: UIInputViewController {
     predictionToken = 0
     hidePrediction()
     DispatchQueue.main.asyncAfter(deadline: deadline) {
-      if self.pendingChoice == token { self.cancelToken(token); self.finishChoice() }
+      if self.pendingChoice == token { self.cancelToken(token); self.abandonPrediction() }
     }
     Self.thread.run {
       let choice = Self.engine.choosePrediction(token, epoch: epoch, sequence: sequence,
@@ -303,21 +447,34 @@ class CommandKeyboardController: UIInputViewController {
         guard DispatchTime.now() < deadline, choice.predictionMode == 3, choice.commit == item,
           self.positionMatches(body) else {
           self.cancelToken(choice.predictionToken)
-          self.finishChoice()
+          self.abandonPrediction()
           return
         }
-        self.predictionMutating = true
-        self.knownBody = body + item
-        self.textDocumentProxy.insertText(item)
-        self.predictionMutating = false
-        self.documentDidChange()
         self.predictionToken = choice.predictionToken
-        self.observe(choice, sequence: sequence)
-        // Read back at most once more before later keys acquire their left context.
-        if self.knownBody.map(self.positionMatches) == true { self.finishChoice() }
-        else { DispatchQueue.main.async { if self.pendingChoice == token { self.finishChoice() } } }
+        self.appendAfterHostRefresh = { [weak self] in
+          guard let self, self.pendingChoice == token, self.predictionEpoch == epoch else { return }
+          guard DispatchTime.now() < deadline, self.positionMatches(body) else {
+            self.abandonPrediction()
+            return
+          }
+          self.appendConfirmedPrediction(choice, after: body, sequence: sequence)
+        }
+        self.requestHostContext()
       }
     }
+  }
+
+  private func appendConfirmedPrediction(_ choice: CassotisKeyResult, after body: String, sequence: UInt64) {
+    let token = pendingChoice
+    predictionMutating = true
+    knownBody = body + choice.commit
+    textDocumentProxy.insertText(choice.commit)
+    predictionMutating = false
+    documentDidChange()
+    observe(choice, sequence: sequence)
+    // Keep a following key behind this write until the host can be read back.
+    if knownBody.map(positionMatches) == true { finishChoice() }
+    else { DispatchQueue.main.async { if self.pendingChoice == token { self.finishChoice() } } }
   }
 
   /// Where dict_sc.db, schema.sql and corpus.tsv live for this extension.
@@ -376,6 +533,7 @@ class CommandKeyboardController: UIInputViewController {
   }
 
   override func viewWillDisappear(_ animated: Bool) {
+    sampledDocument = nil
     afterChoice.removeAll()
     abandonPrediction()
     super.viewWillDisappear(animated)
@@ -880,7 +1038,7 @@ class CommandKeyboardController: UIInputViewController {
       predictionMutating = false
       documentDidChange()
       if Self.predictionEnabled == true, result.predictionMode == 1, let sequence, sequence == inputSequence,
-        let body = knownBody, knownDocument == predictionDocumentID(), (body + result.commit).utf16.count <= 64 {
+        let body = knownBody, knownDocument == predictionDocumentID(), (body + result.commit).utf16.count <= Self.predictionContextLimit {
         knownBody = body + result.commit
         predictionToken = result.predictionToken
         observe(result, sequence: sequence)

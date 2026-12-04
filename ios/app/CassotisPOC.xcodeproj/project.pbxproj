@@ -14,6 +14,7 @@
 		2BF423DEFBB15A3F45850399 = {isa = PBXBuildFile; fileRef = 261B2DBA1BD4B06A9D1AF633; };
 		6AB5C68BC55F9F9E87B29C47 = {isa = PBXBuildFile; fileRef = 54EBDFB41A2B97B64113A43A; };
 		C7F4552E4DEF2213D6ABE098 = {isa = PBXBuildFile; fileRef = 068CDDC298D4F51AAE49420E; };
+		B9CB2765E5FCB98E9A58090F = {isa = PBXBuildFile; fileRef = C5296A9DC170D30469EC8008; };
 		B392A25BED396C4676BFE8F2 = {isa = PBXBuildFile; fileRef = CAD36F85E6A3729FCF7711AA; };
 		DD4DE79EB1C5E91C9E488E12 = {isa = PBXBuildFile; fileRef = 14521C62C9E5FB08FAA8E404; };
 		4F2209D7C503EAE6C64DE8B1 = {isa = PBXBuildFile; fileRef = A72A3729DBBBE9B7203F7AA8; };
@@ -80,6 +81,7 @@
 		261B2DBA1BD4B06A9D1AF633 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ModelProbe.swift"; path = "Keyboard/ModelProbe.swift"; sourceTree = SOURCE_ROOT; };
 		54EBDFB41A2B97B64113A43A = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; name = "CloudSync.mm"; path = "../../macos/src/sync/CloudSync.mm"; sourceTree = SOURCE_ROOT; };
 		068CDDC298D4F51AAE49420E = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "KeyboardCloud.swift"; path = "Keyboard/KeyboardCloud.swift"; sourceTree = SOURCE_ROOT; };
+		C5296A9DC170D30469EC8008 = {isa = PBXFileReference; lastKnownFileType = text.html; name = "PredictionField.html"; path = "Host/PredictionField.html"; sourceTree = SOURCE_ROOT; };
 		CAD36F85E6A3729FCF7711AA = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "KeyboardViewController.swift"; path = "Keyboard/KeyboardViewController.swift"; sourceTree = SOURCE_ROOT; };
 		14521C62C9E5FB08FAA8E404 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CommandKeyboardController.swift"; path = "Keyboard/CommandKeyboardController.swift"; sourceTree = SOURCE_ROOT; };
 		F8C9F204141DC1EEDB4CEEE6 = {isa = PBXFileReference; lastKnownFileType = file; name = "dict_sc.db"; path = "../build/res/dict_sc.db"; sourceTree = SOURCE_ROOT; };
@@ -109,6 +111,7 @@
 				261B2DBA1BD4B06A9D1AF633,
 				54EBDFB41A2B97B64113A43A,
 				068CDDC298D4F51AAE49420E,
+				C5296A9DC170D30469EC8008,
 				CAD36F85E6A3729FCF7711AA,
 				14521C62C9E5FB08FAA8E404,
 				F8C9F204141DC1EEDB4CEEE6,
@@ -235,6 +238,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				B9CB2765E5FCB98E9A58090F,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

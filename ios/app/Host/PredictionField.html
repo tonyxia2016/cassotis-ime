@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>网页输入框联想回归</title>
+<textarea id="field" aria-label="验证输入框" wrap="off" style="margin-top:3em;width:94%;height:5em;font-size:10px"></textarea>
+<script>
+const field = document.getElementById("field");
+const read = () => [field.value, field.selectionStart, field.selectionEnd];
+
+function focusCommand() {
+  if (!field.value.startsWith("@@run ")) return;
+  field.blur();
+  field.focus();
+  field.setSelectionRange(field.value.length, field.value.length);
+}
+
+function start(command, edit) {
+  field.value = command;
+  focusCommand();
+  let started = false;
+  field.oninput = () => {
+    if (started || field.value !== "努力") return;
+    started = true;
+    // The page owns these snapshots independently of the keyboard and UIKit.
+    let before;
+    const rewrite = () => {
+      field.value = "改动";
+      const caret = edit === "busystart" || edit === "earlybusy" ? 0 : 2;
+      field.setSelectionRange(caret, caret);
+    };
+    const busy = ms => {
+      const until = performance.now() + ms;
+      while (performance.now() < until) { /* Stall only this test page. */ }
+    };
+    if (edit === "earlybusy") {
+      rewrite();
+      before = read();
+      busy(950);
+    } else {
+      if (["replace", "retype", "busy", "busystart"].includes(edit)) setTimeout(rewrite, 60);
+      if (edit === "trailing") setTimeout(() => {
+        field.value += "甲乙";
+        field.setSelectionRange(2, 2);
+      }, 60);
+      setTimeout(() => { before = read(); }, 230);
+      if (edit === "busy" || edit === "busystart") setTimeout(() => busy(480), 420);
+    }
+    const final = { unchanged: "努力学习", chain: "努力学习方法", manual: "努力明天", retype: "改动明天" }[edit];
+    const delay = edit === "earlybusy" ? 70 : edit === "chain" ? 1500
+      : edit === "manual" || edit === "retype" ? 5700 : 930;
+    setTimeout(() => {
+      const after = read();
+      const expected = final ? [final, final.length, final.length] : before;
+      webkit.messageHandlers.predictionReport.postMessage({
+        before_tap: before[0], after_tap: after[0],
+        before_selection: before.slice(1), after_selection: after.slice(1),
+        unexpected_writes: Number(after[0] !== expected[0]),
+        unexpected_selection_changes: Number(after[1] !== expected[1] || after[2] !== expected[2])
+      });
+    }, delay);
+  };
+}
+</script>
+</html>

@@ -1,6 +1,7 @@
 import BackgroundTasks
 import ObjectiveC
 import UIKit
+import WebKit
 
 // The host exists to contain the keyboard, feed it commands and collect what it
 // prints. Both travel through the text view, so a run needs neither an App Group
@@ -128,7 +129,7 @@ final class KeyboardField: UITextView {
   override var textInputContextIdentifier: String? { contextIdentifier }
 }
 
-final class HostViewController: UIViewController, UITextViewDelegate {
+final class HostViewController: UIViewController, UITextViewDelegate, WKNavigationDelegate, WKScriptMessageHandler {
   private let textView = KeyboardField()
   private let swiftUIView = KeyboardField()
   private let status = UILabel()
@@ -138,6 +139,7 @@ final class HostViewController: UIViewController, UITextViewDelegate {
   private var saved = 0
   private var predictionProbe: String?
   private var probeStarted = false
+  private var webCommand: String?
 
   override func viewWillAppear(_ animated: Bool) {
     super.viewWillAppear(animated)
@@ -297,18 +299,56 @@ final class HostViewController: UIViewController, UITextViewDelegate {
     }
     // The proxy only learns of programmatic text when the field gains focus, so the
     // command has to be there first.
-    if let command {
+    if let command, predictionProbe?.hasPrefix("web-") == true,
+      let page = Bundle.main.url(forResource: "PredictionField", withExtension: "html") {
+      self.command = nil
+      webCommand = command
+      UIApplication.shared.isIdleTimerDisabled = true
+      let web = WKWebView(frame: view.bounds)
+      web.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+      web.navigationDelegate = self
+      web.configuration.userContentController.add(self, name: "predictionReport")
+      view.addSubview(web)
+      web.loadFileURL(page, allowingReadAccessTo: page)
+    } else if let command {
       self.command = nil
       status.text = "运行中：\(command)"
       UIApplication.shared.isIdleTimerDisabled = true  // a 30 minute run must not lock the phone
       activeField.text = "@@run \(command)@@"
+      activeField.becomeFirstResponder()
+    } else {
+      activeField.becomeFirstResponder()
     }
-    activeField.becomeFirstResponder()
     if let index = arguments.firstIndex(of: "--keyboard"), index + 1 < arguments.count {
       let bundle = arguments[index + 1]
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { self.selectKeyboard(bundle) }
     }
     if arguments.contains("--dump-input-modes") { dumpInputModeMethods() }
+  }
+
+  func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+    guard let command = webCommand, let edit = predictionProbe else { return }
+    webCommand = nil
+    // WebKit supplies a bounded window around the caret. The run label and edit
+    // belong to the host, so keep just the keyboard's options in the text field.
+    let keys = command.split(separator: " ").filter { !$0.hasPrefix("label=") && !$0.hasPrefix("hostedit=") }
+    webView.callAsyncJavaScript("start(command, edit)", arguments: [
+      "command": "@@run \(keys.joined(separator: " "))@@", "edit": String(edit.dropFirst(4)),
+    ], in: nil, in: .page, completionHandler: nil)
+    // A page can finish loading before its scene receives the keyboard.
+    DispatchQueue.main.asyncAfter(deadline: .now() + 1.55) {
+      webView.becomeFirstResponder()
+      webView.evaluateJavaScript("focusCommand()")
+    }
+  }
+
+  func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+    guard message.name == "predictionReport", message.frameInfo.isMainFrame,
+      var report = message.body as? [String: Any], let edit = predictionProbe else { return }
+    report["host_edit"] = edit
+    if let data = try? JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]),
+      let json = String(data: data, encoding: .utf8) { save(json) }
+    controller.removeScriptMessageHandler(forName: "predictionReport")
   }
 
   /// Runs the engine inside this app: the same archive, corpus and replay as the
@@ -399,7 +439,30 @@ final class HostViewController: UIViewController, UITextViewDelegate {
         other.text = "努力"
         other.becomeFirstResponder()
       case "selection": field.selectedRange = NSRange(location: 0, length: 1)
-      case "replace": field.text = "改动"
+      case "unchanged", "chain", "manual": break
+      case "busy":
+        // Stall just the fixture's main thread across the tap and its 100 ms deadline.
+        // The keyboard extension processes the tap in a separate process.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { Thread.sleep(forTimeInterval: 0.4) }
+      case "middle":
+        field.text = "甲乙丙丁"
+        field.selectedRange = NSRange(location: 2, length: 0)
+      case "trailing":
+        field.textStorage.append(NSAttributedString(string: "甲乙"))
+      case "longtrailing":
+        field.textStorage.append(NSAttributedString(string: String(repeating: "尾", count: 160)))
+      case "longleading":
+        field.textStorage.insert(NSAttributedString(string: String(repeating: "首", count: 160)), at: 0)
+      case "farend", "paragraph":
+        let prefix = edit == "farend" ? String(repeating: "前", count: 160) : "第一段。\n"
+        field.text = prefix + "努力"
+        field.selectedRange = NSRange(location: field.text.utf16.count, length: 0)
+      case "storage":
+        field.textStorage.replaceCharacters(in: NSRange(location: 0, length: field.textStorage.length), with: "变更")
+      case "longer": field.text = "改写文字"
+      case "short": field.text = "变"
+      case "empty": field.text = ""
+      case "replace", "retype": field.text = "改动"
       case "notified":
         field.inputDelegate?.textWillChange(field)
         field.text = "改动"
@@ -418,12 +481,30 @@ final class HostViewController: UIViewController, UITextViewDelegate {
       // UIKit's item-provider paste delivers the text asynchronously. Sample
       // after that edit, still before the scripted candidate tap at 600 ms.
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+        let beforeRange = field.selectedRange
+        let otherRange = other.selectedRange
         let before = [field.text ?? "", other.text ?? ""]
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) {
+        // At pace=600, read after the last requested key and before the keyboard
+        // inserts its own report into the field. Keep expectations on the host.
+        let expectedText: String
+        let delay: TimeInterval
+        switch edit {
+        case "unchanged": (expectedText, delay) = ("努力学习", 0.65)
+        case "chain": (expectedText, delay) = ("努力学习方法", 1.25)
+        case "manual": (expectedText, delay) = ("努力明天", 5.45)
+        case "retype": (expectedText, delay) = ("改动明天", 5.45)
+        default: (expectedText, delay) = (before[0], 0.65)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
           let after = [field.text ?? "", other.text ?? ""]
+          let expectedRange = expectedText == before[0] ? beforeRange : NSRange(location: expectedText.utf16.count, length: 0)
+          let afterRange = field.selectedRange
           let report: [String: Any] = ["host_edit": edit, "before_tap": before, "after_tap": after,
-            "other_focused": other.isFirstResponder, "selection_length": field.selectedRange.length,
-            "unexpected_writes": before == after ? 0 : 1]
+            "other_focused": other.isFirstResponder, "selection_length": afterRange.length,
+            "before_selection": [beforeRange.location, beforeRange.length],
+            "after_selection": [afterRange.location, afterRange.length],
+            "unexpected_writes": after == [expectedText, before[1]] ? 0 : 1,
+            "unexpected_selection_changes": afterRange == expectedRange && other.selectedRange == otherRange ? 0 : 1]
           if let data = try? JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]),
             let json = String(data: data, encoding: .utf8) { self.save(json) }
         }

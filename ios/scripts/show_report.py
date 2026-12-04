@@ -4,7 +4,7 @@ import json, sys
 j = json.load(open(sys.argv[1]))
 if "run" not in j:
     print(json.dumps(j, ensure_ascii=False))
-    sys.exit(1 if j.get("unexpected_writes") else 0)
+    sys.exit(1 if j.get("unexpected_writes") or j.get("unexpected_selection_changes") else 0)
 r = j["run"]
 if "functions" in r:
     print(r["label"], j["device"], "units", r["units"], "before", r["before_mb"], "end", r["end_mb"], "peak", r["peak_mb"], "available", r["available_mb"])

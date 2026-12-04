@@ -36,11 +36,21 @@
 
 ### iOS 宿主主动改写正文
 
-真机上用两个具有相同内容的 UITextView 切换焦点，旧点击没有改写任一字段。非空选区、系统粘贴、撤销、重做和通过输入代理通知的替换也都撤销了旧候选。用 UIKit 粘贴“粘贴”后点击旧按钮，两个文本框的正文保持原样。键盘在收到宿主变更通知时立即清理候选，并在实际写入前复核文档 ID、选区和左右文。[Apple 自定义键盘文本交互](https://developer.apple.com/documentation/uikit/handling-text-interactions-in-custom-keyboards)
+iPhone 15 Pro 上的构建 2 可以稳定复现两种误写。应用把 `UITextView.text` 从“努力”改成“改动”，点击原来的“学习”得到“改动学习”。通过 `replace(_:withText:)` 把同一段替换成“粘贴”，旧点击得到“粘贴学习”。两种操作都没有额外通知键盘，重复读取文档代理仍能读到旧的“努力”。
 
-iOS 同字段静默替换仍有可复现的限制。若宿主在同一字段直接给 `UITextView.text` 赋值，把“努力”改成等长的“改动”，UIKit 仍可能向键盘返回“努力”。在 iPhone 15 Pro 上点击旧的“学习”得到“改动学习”。通过文本范围把原文改为“粘贴”且缺少有效通知时，旧点击同样得到“粘贴学习”。公开的 UITextDocumentProxy 只提供系统传来的上下文和写入方法，缺少“左文仍等于预期值才插入”的原子操作。遇到此类宿主时，可在“言泉设置”关闭“中文持续联想”。[Apple 文档代理](https://developer.apple.com/documentation/uikit/uitextdocumentproxy) · [双字段回归宿主](../../ios/app/Host/AppDelegate.swift)
+构建 3 在准备联想列表和处理点选时，通过 `adjustTextPosition(byCharacterOffset:)` 请求位于文首之前的位置。实测的原生和网页输入框都保留了原有光标。键盘根据当前文档的回调方式复核正文。单次回报的输入框需要分别回应两次请求。网页输入框可能先回报 UIKit 缓存，再回报页面正文，因此同一次请求的两次回报都必须吻合。每次校验都核对文档标识、光标左侧完整预期文本、空右文和空选区。超出点击后的 100 ms、焦点或选区变化、正文不符时，取消点选并放行后续按键。普通拼音按键直接走原有路径。[键盘实现](../../ios/app/Keyboard/CommandKeyboardController.swift) · [Apple 文本位置](https://developer.apple.com/documentation/uikit/uitextinput/position(from:offset:))
+
+回归宿主在键盘扩展之外读取两个真实输入框的正文和选区。相同设备上的构建 3 对上述两种旧点击分别保留“改动”和“粘贴”，光标均停在第二个字后。覆盖的改写还包括清空、缩短、改变光标右侧、在原词前加整段文字，以及直接修改 `textStorage`。选中文字、切换到内容相同的另一个框、系统粘贴、撤销和重做也检查实际正文和选区。单独让宿主主线程在点击期间忙碌 400 ms，恢复后旧点击仍未写入。[双字段回归宿主](../../ios/app/Host/AppDelegate.swift)
+
+在同一部手机的独立测试应用中，`UITextField`、网页 `input` 和 `textarea` 均实际连选出“努力学习方法”。网页通过 JavaScript 给 `value` 赋值后，点击旧“学习”保留“改动”。页面在改写后把光标移到文首并忙碌，恢复后正文和光标都保持原样。仓库中的网页回归用例直接读取 DOM 的 `value`、`selectionStart` 和 `selectionEnd`。Apple 的文档代理分别提供上下文读取和插入，最后一次复核与写入之间没有跨进程原子保证。[网页回归用例](../../ios/app/Host/PredictionField.html) · [Apple 文档代理](https://developer.apple.com/documentation/uikit/uitextdocumentproxy)
 
 ## 性能
+
+构建 3 在同一部 iPhone 15 Pro 上使用日常键盘、启用字符模型，以 85 ms 的按键间隔连续回放 100 轮。每轮均得到“努力学习方法”。300 次候选更新中，从观察到提交至候选栏更新的 P95 为 2.89 ms，从选词至候选栏更新的 P95 为 39.07 ms。冷启动第一笔分别为 59.53 和 60.77 ms。
+
+点“学习”的同时按下 `mingtian` 的首字母，100 轮均为“努力学习明天”。忽略联想直接打字，以及关闭联想后直接打字，各 100 轮均为“努力明天”。这两组各记录了 1,200 个拼音字母，松键至候选更新的 P95 分别为 3.26 ms 和 3.22 ms。
+
+下表保留首次验收构建的数据，包含修复前 iPhone 15 Pro 的基线。
 
 | 测量 | 样本与结果 |
 |---|---|
@@ -81,4 +91,24 @@ ios/scripts/device_keyboard.sh uikit prediction_manual 'mode=type prediction=1 l
 
 复测日常键盘的普通按键耗时时，使用 `mode=type learning=0 lm=1 taps=1 hold=55 pace=60 keys=nuli_mingtian_ cycles=100 expect=努力明天`，分别指定 `prediction=0` 和 `prediction=1`。每轮从同一个空输入框开始，字符模型在首个按键前就绪。
 
-在同一真机命令中使用 `pace=600 hostedit=focus keys=nuli_#1` 可复现双框测试。把 `focus` 换成 `selection`、`paste`、`undo`、`redo` 或 `notified` 测试正常宿主操作。`replace` 与 `range` 可复现未通知的程序化替换。测试宿主独立记录旧点击前后两个文本框的实际正文，发生额外写入时命令返回失败。
+```sh
+ios/scripts/device_keyboard.sh swiftui prediction_chain_100 'mode=type learning=0 lm=1 pace=85 keys=nuli_#1#1 cycles=100 expect=努力学习方法'
+ios/scripts/device_keyboard.sh swiftui prediction_picktype_100 'mode=type learning=0 lm=1 pace=90 keys=nuli_{picktype}ingtian_ cycles=100 expect=努力学习明天'
+```
+
+在同一真机上运行以下命令可复测静默改写和正常输入。每个报告直接取自宿主文本框。正文或选区不符合预期时，脚本返回失败。
+
+```sh
+(
+  set -e
+  for edit in replace range storage empty short longer middle trailing longleading longtrailing farend paragraph selection focus notified paste undo redo busy unchanged
+  do
+    ios/scripts/device_keyboard.sh swiftui "prediction_$edit" "mode=type learning=0 lm=0 pace=600 hostedit=$edit keys=nuli_#1"
+  done
+)
+ios/scripts/device_keyboard.sh swiftui prediction_host_chain 'mode=type learning=0 lm=0 pace=600 hostedit=chain keys=nuli_#1#1'
+ios/scripts/device_keyboard.sh swiftui prediction_host_manual 'mode=type learning=0 lm=0 pace=600 hostedit=manual keys=nuli_mingtian_'
+ios/scripts/device_keyboard.sh swiftui prediction_host_retype 'mode=type learning=0 lm=0 pace=600 hostedit=retype keys=nuli_{picktype}ingtian_'
+```
+
+在这些命令中把 `hostedit` 设为 `web-replace`、`web-trailing`、`web-busy`、`web-busystart` 或 `web-earlybusy` 可复测网页改写及延迟回报。取 `web-chain`、`web-manual`、`web-retype` 时，分别沿用上面三个宿主命令的按键序列。
