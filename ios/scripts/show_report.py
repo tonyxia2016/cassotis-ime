@@ -3,7 +3,8 @@
 import json, sys
 j = json.load(open(sys.argv[1]))
 if "run" not in j:
-    print(json.dumps(j, ensure_ascii=False)); sys.exit()
+    print(json.dumps(j, ensure_ascii=False))
+    sys.exit(1 if j.get("unexpected_writes") else 0)
 r = j["run"]
 if "functions" in r:
     print(r["label"], j["device"], "units", r["units"], "before", r["before_mb"], "end", r["end_mb"], "peak", r["peak_mb"], "available", r["available_mb"])
@@ -32,7 +33,7 @@ if "document" in r:  # mode=type
     if "release_ms" in r:
         m = r["release_ms"]
         print(f"  key-down compute {r.get('speculates')}  release->drawn n {m['count']} p50 {m['p50']:.1f} p95 {m['p95']:.1f} max {m['max']:.1f} ms  polls applied {r.get('polls_applied')} dropped {r.get('polls_dropped')}")
-    sys.exit()
+    sys.exit(1 if r.get("mismatches") else 0)
 print(f"{r['label']}  {j['device']} iOS {j['os']} full_access={j['full_access']}")
 print("  marks  " + "  ".join(f"{m['name']}={m['mb']}MB(avail {m['available_mb']})" for m in j["marks"]))
 print(f"  keys {r['keys']} in {r['seconds']:.0f}s  first {r['first_rate']:.3f}  digest {r['digest']}  err={r['error']!r}")

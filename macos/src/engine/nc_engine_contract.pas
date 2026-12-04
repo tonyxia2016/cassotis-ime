@@ -21,6 +21,9 @@ type
         function SetSurrounding(const context_id: QWord; const text: string;
             const cursor_offset: Integer; const generation_id: QWord; const reported: Boolean = True): Boolean;
             virtual; abstract;
+        procedure EnablePrediction(const context_id: QWord); virtual;
+        function PredictionAction(const context_id, generation_id: QWord;
+            operation: TncPredictionOperation; const action: TncPredictionAction): TncEngineResult; virtual;
         function GetState(out state: TncEngineState): Boolean;
             virtual; abstract;
         function SetState(const state: TncEngineState): Boolean;
@@ -51,6 +54,16 @@ implementation
 function TncEngineCore.ImportUserWords(const path: string; out entries, imported: Integer): Boolean;
 begin
     entries := 0; imported := 0; Result := False;
+end;
+
+procedure TncEngineCore.EnablePrediction(const context_id: QWord);
+begin
+end;
+
+function TncEngineCore.PredictionAction(const context_id, generation_id: QWord;
+    operation: TncPredictionOperation; const action: TncPredictionAction): TncEngineResult;
+begin
+    nc_initialize_engine_result(Result);
 end;
 
 function TncEngineCore.UserDataChanged: Boolean;

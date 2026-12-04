@@ -815,6 +815,8 @@ type
         m_pending_commit_segment_path: string;
         m_pending_commit_query_key: string;
         m_last_debug_commit_segment_path: string;
+        m_prediction_choice, m_collect_prediction: Boolean;
+        m_prediction_path: string;
         m_last_lookup_key: string;
         m_last_lookup_normalized_from: string;
         // The remainder of a partial selection made under a swap-corrected
@@ -1461,6 +1463,10 @@ type
         function get_debug_pending_commit_segment_path: string;
         function get_dictionary_debug_info: string;
         function should_handle_key(const key_code: Word; const key_state: TncKeyState): Boolean;
+        property CollectPrediction: Boolean read m_collect_prediction write m_collect_prediction;
+        property PredictionPath: string read m_prediction_path;
+        property PredictionDictionary: TncDictionaryProvider read m_dictionary;
+        procedure prediction_appended;
         function commit_text(out out_text: string): Boolean;
         function remove_user_candidate(const pinyin: string; const text: string): Boolean; overload;
         function remove_user_candidate(const pinyin: string; const text: string;
@@ -138498,6 +138504,7 @@ begin
             False, '', True);
     end;
     m_pending_commit_query_key := reading;
+    m_prediction_choice := punctuation = '';
     Result := True;
 end;
 
@@ -154729,6 +154736,7 @@ var
     query_key: string;
     normalized_remaining: string;
 begin
+    m_prediction_choice := False;
     m_pending_commit_text := text;
     m_quick_input.pending_commit := m_quick_input.exclusive;
     m_pending_commit_remaining := remaining_pinyin;
@@ -156687,6 +156695,7 @@ var
             is_fuzzy_pinyin_active and (selected.fuzzy_cost > 0), '',
             nonlearnable_generated_selection or
             short_exact_lexicon_completion_selection, chosen_short_phrase);
+        m_prediction_choice := True;
         Result := True;
     end;
 begin
@@ -187607,11 +187616,25 @@ begin
     // Custom phrases share the quick-input commit path and must remain
     // literal. Quick-input text already follows its own script setting.
     // Capture this before commit_text_raw resets the pending state.
+    m_prediction_path := '';
     literal_or_quick_input := m_quick_input.pending_commit;
     Result := commit_text_raw(out_text);
     if Result and (m_config.dictionary_variant = dv_traditional) and
         not literal_or_quick_input then
+    begin
         out_text := nc_simplified_to_traditional(out_text);
+        if m_prediction_path <> '' then
+            m_prediction_path := nc_simplified_to_traditional(m_prediction_path);
+    end;
+end;
+
+procedure TncEngine.prediction_appended;
+begin
+    m_prev_committed_text := '';
+    m_prev_committed_pinyin := '';
+    m_last_committed_text := '';
+    m_last_committed_pinyin := '';
+    clear_one_key_completion_feedback_target;
 end;
 
 function TncEngine.get_one_key_completion_raw: TncOneKeyCompletion;
@@ -189749,6 +189772,13 @@ begin
         note_segment_path_context(combined_segment_path);
     end;
     m_last_debug_commit_segment_path := combined_segment_path;
+    if CollectPrediction and m_prediction_choice and (remaining_pinyin = '') and
+        (combined_segment_path <> '') and
+        (StringReplace(combined_segment_path, #3, '', [rfReplaceAll]) = out_text) and
+        ((Pos(#3, combined_segment_path) > 0) or ((m_dictionary <> nil) and
+        (m_dictionary.is_base_entry(full_pinyin, out_text) or
+         m_dictionary.is_user_entry(full_pinyin, out_text)))) then
+        m_prediction_path := combined_segment_path;
     if (not literal_only_commit) and (not fuzzy_commit_choice) and
         (normalized_pinyin <> '') and
         (commit_text <> '') and

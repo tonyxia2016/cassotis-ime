@@ -252,7 +252,8 @@ final class KeyboardViewController: CommandKeyboardController, KeysViewDelegate,
 
   override func showCandidates(_ candidates: [String], preedit: String, selected: Int, more: Bool) {
     candidatesMore = more
-    candidateBar.set(candidates, selected: max(selected, 0), more: more)
+    candidateBar.allowsExpansion = !showingPrediction
+    candidateBar.set(candidates, selected: showingPrediction ? selected : max(selected, 0), more: more)
     if candidates.isEmpty {
       collapseGrid()
     } else if !candidateGrid.isHidden {
@@ -296,7 +297,7 @@ final class KeyboardViewController: CommandKeyboardController, KeysViewDelegate,
   }
 
   func returnKey() { pressSpecial(3, fallback: "\n") }
-  func showPage(_ page: KeyPage) { keysView.show(page) }
+  func showPage(_ page: KeyPage) { abandonPrediction(); keysView.show(page) }
 
   func emoji() {
     commitComposition()
@@ -308,6 +309,7 @@ final class KeyboardViewController: CommandKeyboardController, KeysViewDelegate,
   }
 
   func settings() {
+    abandonPrediction()
     guard settingsPanel == nil else { return }
     let panel = SettingsPanel()
     panel.delegate = self
@@ -328,6 +330,7 @@ final class KeyboardViewController: CommandKeyboardController, KeysViewDelegate,
   }
 
   func moveCaret(_ steps: Int) {
+    abandonPrediction()
     guard preedit.isEmpty else { return }  // the trackpad moves the caret, not the candidates
     for _ in 0..<abs(steps) { moveCursorInDocument(steps < 0 ? "ArrowLeft" : "ArrowRight") }
   }
@@ -349,7 +352,7 @@ final class KeyboardViewController: CommandKeyboardController, KeysViewDelegate,
   }
 
   func candidatesExpanded(_ expanded: Bool) {
-    if expanded {
+    if expanded && !showingPrediction {
       candidateGrid.set(shownCandidates, more: candidatesMore)
       candidateGrid.isHidden = false
       keysView.isHidden = true
@@ -386,6 +389,7 @@ final class KeyboardViewController: CommandKeyboardController, KeysViewDelegate,
     let argument = String(token.dropFirst().dropLast().split(separator: ":", maxSplits: 1).last ?? "")
     switch token {
     case "{settings}", "{status}": settings()
+    case "{trackleft}": moveCaret(-1)
     case "{emoji}": emoji()
     case "{close}": closeOverlays()
     case "{expand}":
@@ -394,7 +398,7 @@ final class KeyboardViewController: CommandKeyboardController, KeysViewDelegate,
     case "{reset}": commitComposition()
     default:
       if token.hasPrefix("{page:") {
-        keysView.show(argument == "numbers" ? .numbers : argument == "symbols" ? .symbols : .letters)
+        showPage(argument == "numbers" ? .numbers : argument == "symbols" ? .symbols : .letters)
       } else if token.hasPrefix("{set:"), let id = Int32(argument) {
         activateSetting(id)
       } else if token.hasPrefix("{sym:") {

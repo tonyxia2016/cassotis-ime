@@ -20,7 +20,7 @@ type
     TncIpcDispatcher = class
     private
         FEngine: TncEngineCore;
-        FShutdownRequested: Boolean;
+        FShutdownRequested, FPredictionCapable: Boolean;
         procedure InitializeResponse(const request: TncIpcEnvelope;
             out response: TncIpcEnvelope);
         procedure SetErrorResponse(const request: TncIpcEnvelope;
@@ -86,6 +86,9 @@ procedure TncIpcDispatcher.DispatchRequest(const request: TncIpcEnvelope;
     out response: TncIpcEnvelope);
 var
     active, include_custom_phrases, surrounding_reported: Boolean;
+    prediction: TncPredictionAction;
+    operation: TncPredictionOperation;
+    probe: TBytes;
     surrounding_text: string;
     cursor_offset: Integer;
     candidate_index, page_index, import_entries, import_count: Integer;
@@ -119,6 +122,13 @@ begin
                 response.message_type := imt_pong;
                 response.payload := Copy(request.payload, 0,
                     Length(request.payload));
+                probe := TBytes.Create(67, 65, 83, 80, 1, 0, 1, 0); // CASP, version 1, feature bit 0
+                if (Length(request.payload) = Length(probe)) and
+                    CompareMem(@request.payload[0], @probe[0], Length(probe)) then
+                begin
+                    FPredictionCapable := True;
+                    response.payload[3] := 65; // CASA distinguishes the original echo.
+                end;
             end;
         imt_create_context:
             begin
@@ -192,6 +202,7 @@ begin
                         c_ipc_dispatch_error_invalid_payload, payload_error);
                     Exit;
                 end;
+                if FPredictionCapable then FEngine.EnablePrediction(request.context_id);
                 engine_result := FEngine.ProcessKey(request.context_id,
                     request.generation_id, key_event);
                 response.message_type := imt_engine_result;
@@ -254,6 +265,30 @@ begin
                 response.message_type := imt_engine_result;
                 response.payload := nc_encode_engine_result_payload(engine_result);
             end;
+        imt_prediction_observed, imt_choose_prediction, imt_cancel_prediction:
+            begin
+                if not FPredictionCapable then
+                begin
+                    SetErrorResponse(request, response, c_ipc_dispatch_error_unsupported, 'Prediction was not negotiated');
+                    Exit;
+                end;
+                case request.message_type of
+                    imt_prediction_observed: operation := po_observe;
+                    imt_choose_prediction: operation := po_choose;
+                    else operation := po_cancel;
+                end;
+                if not nc_try_decode_prediction(request.payload, operation, prediction, payload_error) then
+                begin
+                    SetErrorResponse(request, response, c_ipc_dispatch_error_invalid_payload, payload_error);
+                    Exit;
+                end;
+                engine_result := FEngine.PredictionAction(request.context_id, request.generation_id, operation, prediction);
+                if operation <> po_cancel then
+                begin
+                    response.message_type := imt_engine_result;
+                    response.payload := nc_encode_engine_result_payload(engine_result);
+                end;
+            end;
         imt_get_state:
             begin
                 // Keystroke clients only need flags and shortcuts. Keep the
@@ -271,7 +306,7 @@ begin
                 operation_succeeded := FEngine.GetState(engine_state);
                 if operation_succeeded then
                     response.payload := nc_encode_engine_state_payload(
-                        engine_state, include_custom_phrases)
+                        engine_state, include_custom_phrases, FPredictionCapable)
                 else
                     SetErrorResponse(request, response,
                         c_ipc_dispatch_error_operation_failed,
@@ -280,7 +315,7 @@ begin
         imt_set_state:
             begin
                 if not nc_try_decode_engine_state_payload(request.payload,
-                    engine_state, payload_error) then
+                    engine_state, payload_error, include_custom_phrases) then
                 begin
                     SetErrorResponse(request, response,
                         c_ipc_dispatch_error_invalid_payload, payload_error);
@@ -288,16 +323,20 @@ begin
                 end;
                 // Older settings clients cannot express this field. Mode/page
                 // changes from them must not erase the user's phrase list.
-                if (request.payload[0] < 9) and (request.payload[1] = 0) then
+                if (request.payload[0] = 10) and not FPredictionCapable then
                 begin
-                    if not FEngine.GetState(previous_state) then
-                    begin
-                        SetErrorResponse(request, response,
-                            c_ipc_dispatch_error_operation_failed, 'Unable to read engine state');
-                        Exit;
-                    end;
-                    engine_state.custom_phrases := previous_state.custom_phrases;
+                    SetErrorResponse(request, response, c_ipc_dispatch_error_unsupported, 'State was not negotiated');
+                    Exit;
                 end;
+                if not FEngine.GetState(previous_state) then
+                begin
+                    SetErrorResponse(request, response, c_ipc_dispatch_error_operation_failed, 'Unable to read engine state');
+                    Exit;
+                end;
+                if not include_custom_phrases then engine_state.custom_phrases := previous_state.custom_phrases;
+                if request.payload[0] < 10 then engine_state.prediction_enabled := previous_state.prediction_enabled;
+                engine_state.prediction_preference_set := previous_state.prediction_preference_set or
+                    (engine_state.prediction_enabled <> previous_state.prediction_enabled);
                 operation_succeeded := FEngine.SetState(engine_state);
                 if not operation_succeeded then
                     SetErrorResponse(request, response,

@@ -63,9 +63,10 @@ NSRect CassotisPanelFrameAtCaret(NSRect caret, NSSize size, NSRect visible) {
 }
 - (void)showResult:(const cassotis::Result &)r client:(id)client {
     ++_revision;
-    if(r.preedit.empty() || (r.candidates.empty() && r.rawInput.empty() && r.completion.empty() && r.warnings.empty())) { [self orderOut:nil]; return; }
+    const bool prediction=r.predictionMode==cassotis::PredictionMode::List;
+    if((r.preedit.empty() && !prediction) || (r.candidates.empty() && r.rawInput.empty() && r.completion.empty() && r.warnings.empty())) { [self orderOut:nil]; return; }
     NSRect caret=NSMakeRect(NSEvent.mouseLocation.x,NSEvent.mouseLocation.y,1,20);
-    CassotisClientCaretRect(client,&caret);
+    if(!CassotisClientCaretRect(client,&caret) && prediction) { [self orderOut:nil]; return; }
     NSScreen *screen=NSScreen.mainScreen;
     // Insertion rectangles may have zero width; rect intersection would then
     // miss the caret's display and fall back to the application's main screen.

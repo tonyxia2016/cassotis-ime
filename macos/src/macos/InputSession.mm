@@ -278,8 +278,15 @@ BOOL CassotisModifierTapInterrupted(const CassotisModifierTap &tap, const Cassot
     // handler ran. A count that may not match its time cannot show that.
     return inputs && !(inputs==1 && a.steady && a.lastInput>end);
 }
+static uint32_t mouseDownCount() {
+    auto source=kCGEventSourceStateCombinedSessionState;
+    return CGEventSourceCounterForEventType(source,kCGEventLeftMouseDown)+
+        CGEventSourceCounterForEventType(source,kCGEventRightMouseDown)+
+        CGEventSourceCounterForEventType(source,kCGEventOtherMouseDown);
+}
 @implementation CassotisInputSession {
     std::unique_ptr<cassotis::EngineClient> _engine;
+    NSString *_socketPath;
     cassotis::Result _result;
     CassotisCandidatePanel *_panel;
     CassotisInputModePanel *_modePanel;
@@ -298,13 +305,27 @@ BOOL CassotisModifierTapInterrupted(const CassotisModifierTap &tap, const Cassot
     NSString *_startupText, *_startupContext;
     NSTimeInterval _startupStarted;
     BOOL _startupMayCommit;
+    // Absolute UTF-16 insertion point and the text outside the marked range.
+    NSUInteger _predictionCaret, _predictionLength;
+    NSString *_predictionLeft, *_predictionRight;
+    __weak id<IMKTextInput> _predictionClient;
+    uint32_t _predictionMouseDownCount;
+    uint64_t _predictionEpoch, _predictionSequence;
+    BOOL _predictionReadback;
 }
-- (instancetype)init {
+- (instancetype)init { return [self initWithSocketPath:CassotisSocketPath()]; }
+- (instancetype)initWithSocketPath:(NSString *)path {
     self=[super init]; if(self) {
+        _socketPath=[path copy];
+        _predictionEpoch=1;
         _engine=std::make_unique<cassotis::EngineClient>(); _panel=[[CassotisCandidatePanel alloc] init];
         _modePanel=[[CassotisInputModePanel alloc] init];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(modeHintPreferenceChanged:)
             name:modeHintChanged object:nil];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(predictionPreferenceChanged:)
+            name:@"CassotisPredictionPreferenceChanged" object:nil];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(menuBeganTracking:)
+            name:NSMenuDidBeginTrackingNotification object:nil];
         __weak CassotisInputSession *weak=self;
         _panel.selection=^(NSInteger index){ [weak selectCandidate:index]; };
         _panel.deletion=^(NSInteger index){ [weak deleteCandidate:index]; };
@@ -403,7 +424,10 @@ BOOL CassotisModifierTapInterrupted(const CassotisModifierTap &tap, const Cassot
 }
 - (BOOL)ensureReady {
     if(_engine->connected()) return YES;
-    if(!_engine->connect(utf8(CassotisSocketPath()))) { CassotisStartEngine(); return NO; }
+    if(!_engine->connect(utf8(_socketPath))) {
+        if([_socketPath isEqual:CassotisSocketPath()]) CassotisStartEngine();
+        return NO;
+    }
     try {
         _engine->active(true);
         auto state=_engine->state(false); _panel.completionKey=state.completionKey;
@@ -452,6 +476,7 @@ BOOL CassotisModifierTapInterrupted(const CassotisModifierTap &tap, const Cassot
     [NSRunLoop.mainRunLoop addTimer:_timer forMode:NSRunLoopCommonModes];
 }
 - (void)deactivate {
+    [self clearPrediction];
     _decimalInput={};
     [self cancelModeFeedback];
     [self commit]; _active=NO; [_timer invalidate]; _timer=nil; [_panel orderOut:nil];
@@ -549,8 +574,116 @@ BOOL CassotisModifierTapInterrupted(const CassotisModifierTap &tap, const Cassot
             }
         }
         final.commit=committed;
+        final.predictionMode=cassotis::PredictionMode::None;
+        final.predictionToken=0;
         [self clearStartup];[self apply:final];
     } catch(...) { [self recover]; }
+}
+- (void)predictionPreferenceChanged:(NSNotification *)note {
+    if(![note.object boolValue]) [self clearPrediction];
+}
+- (void)clearPrediction {
+    uint64_t token=_result.predictionToken;
+    if(_result.predictionMode==cassotis::PredictionMode::List) {
+        _result={};
+        [_panel orderOut:nil];
+    }
+    _result.predictionToken=0;
+    _result.predictionMode=cassotis::PredictionMode::None;
+    _predictionReadback=NO;
+    _predictionLeft=nil; _predictionRight=nil; _predictionClient=nil;
+    ++_predictionEpoch;
+    if(token && _engine->connected()) {
+        try { _engine->cancelPrediction(token,_predictionEpoch-1,++_predictionSequence); }
+        catch(...) { _engine->disconnect(); }
+    }
+}
+- (BOOL)readPredictionLeft:(NSString **)left right:(NSString **)right
+                     caret:(NSUInteger *)caret length:(NSUInteger *)length {
+    @try {
+        id<IMKTextInput> client=self.client;
+        NSRange range=[client selectedRange];
+        NSInteger size=[client length];
+        if(!client || size<0 || size==NSNotFound || range.length || range.location>(NSUInteger)size) return NO;
+        NSUInteger n=MIN(range.location,64), m=MIN((NSUInteger)size-range.location,64);
+        NSString *a=n?[client attributedSubstringFromRange:NSMakeRange(range.location-n,n)].string:@"";
+        NSString *b=m?[client attributedSubstringFromRange:NSMakeRange(range.location,m)].string:@"";
+        if(!a || !b || a.length!=n || b.length!=m) return NO;
+        if(n && CFStringIsSurrogateLowCharacter([a characterAtIndex:0])) a=[a substringFromIndex:1];
+        if(m && CFStringIsSurrogateHighCharacter([b characterAtIndex:m-1])) b=[b substringToIndex:m-1];
+        *left=a; *right=b; *caret=range.location; *length=size;
+        return YES;
+    } @catch(NSException *exception) { (void)exception; return NO; }
+}
+- (void)capturePredictionPosition {
+    NSString *left=nil, *right=nil;
+    NSUInteger caret=0, length=0;
+    _predictionLeft=nil;
+    if([self readPredictionLeft:&left right:&right caret:&caret length:&length]) {
+        _predictionLeft=left; _predictionRight=right;
+        _predictionCaret=caret; _predictionLength=length;
+        // IMK's uniqueClientIdentifierString generates a new value per call.
+        // The session receives the actual input client on activation and events.
+        _predictionClient=self.client;
+    }
+}
+- (BOOL)predictionPositionMatches {
+    NSString *left=nil, *right=nil;
+    NSUInteger caret=0, length=0;
+    if(!_active || !_predictionClient || _predictionClient!=self.client || !_predictionLeft ||
+       ![self readPredictionLeft:&left right:&right caret:&caret length:&length]) return NO;
+    return caret==_predictionCaret && length==_predictionLength &&
+        [_predictionLeft isEqual:left] && [_predictionRight isEqual:right];
+}
+- (void)observePrediction:(BOOL)retry {
+    if(!_predictionReadback) return;
+    if(![self predictionPositionMatches]) {
+        if(retry) {
+            uint64_t epoch=_predictionEpoch, token=_result.predictionToken;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if(self->_predictionEpoch==epoch && self->_result.predictionToken==token) [self observePrediction:NO];
+            });
+        } else [self clearPrediction];
+        return;
+    }
+    _predictionReadback=NO;
+    try {
+        auto next=_engine->observePrediction(_result.predictionToken,_predictionEpoch,_predictionSequence,utf8(_predictionLeft));
+        if(next.predictionMode!=cassotis::PredictionMode::List) { [self clearPrediction]; return; }
+        _result=std::move(next);
+        _predictionMouseDownCount=mouseDownCount();
+        [_panel showResult:_result client:self.client];
+        if(!_panel.visible) [self clearPrediction];
+    } catch(...) { [self clearPrediction]; }
+}
+- (void)expectPredictionAfter:(NSString *)text {
+    if(!_predictionLeft || _committing) { [self clearPrediction]; return; }
+    _predictionCaret+=text.length; _predictionLength+=text.length;
+    NSString *left=[_predictionLeft stringByAppendingString:text];
+    NSUInteger start=left.length>64?left.length-64:0;
+    if(start && CFStringIsSurrogateLowCharacter([left characterAtIndex:start])) ++start;
+    _predictionLeft=[left substringFromIndex:start];
+    _predictionReadback=YES;
+    [self observePrediction:YES];
+}
+- (void)choosePrediction:(NSInteger)slot {
+    if(_result.predictionMode!=cassotis::PredictionMode::List || slot<0 ||
+        (size_t)slot>=_result.candidates.size() || ![self predictionPositionMatches]) { [self clearPrediction]; return; }
+    auto word=_result.candidates[slot].text;
+    auto token=_result.predictionToken, epoch=_predictionEpoch;
+    try {
+        auto chosen=_engine->choosePrediction(token,epoch,++_predictionSequence,_result.candidateRevision,(int32_t)slot,word);
+        if(_result.predictionToken!=token || _predictionEpoch!=epoch) return;
+        if(chosen.predictionMode!=cassotis::PredictionMode::Append || chosen.commit!=word ||
+            ![self predictionPositionMatches]) { [self clearPrediction]; return; }
+        _result=std::move(chosen); // queued clicks can no longer select the old list
+        id client=self.client;
+        NSString *text=str(word);
+        @try { [client insertText:text replacementRange:NSMakeRange(NSNotFound,NSNotFound)]; }
+        @catch(NSException *exception) { (void)exception; [_panel orderOut:nil]; [self clearPrediction]; return; }
+        if(_predictionEpoch==epoch && client==self.client) [self expectPredictionAfter:text];
+        if(_result.predictionMode!=cassotis::PredictionMode::List) [_panel orderOut:nil];
+    } catch(...) { [self clearPrediction]; }
 }
 - (void)apply:(const cassotis::Result &)r {
     if(!r.preedit.empty()) [self cancelModeFeedback];
@@ -569,12 +702,24 @@ BOOL CassotisModifierTapInterrupted(const CassotisModifierTap &tap, const Cassot
         }
         [client setMarkedText:marked selectionRange:NSMakeRange(marked.length,0)
             replacementRange:NSMakeRange(NSNotFound,NSNotFound)];
-        if(self.client==client && _active) [_panel showResult:r client:client];
+        if(self.client==client && _active) {
+            if(r.predictionMode==cassotis::PredictionMode::Commit && !_committing) {
+                ++_predictionSequence;
+                // Replace the pinyin list in the same nonactivating window when
+                // the document already confirms the insert. Hide it during a retry.
+                [self expectPredictionAfter:str(r.commit)];
+                if(_result.predictionMode!=cassotis::PredictionMode::List) [_panel orderOut:nil];
+            } else {
+                [_panel showResult:r client:client];
+                if(r.preedit.empty()) { _predictionLeft=nil; _predictionRight=nil; }
+            }
+        }
     } @catch(NSException *e) {
         (void)e; [self clearStartup]; _engine->disconnect(); _result={}; [_panel orderOut:nil];
     }
 }
 - (void)recover {
+    [self clearPrediction];
     _decimalInput={};
     [self cancelModeFeedback];
     // The engine never writes to applications. After an uncertain reply, commit
@@ -589,6 +734,17 @@ BOOL CassotisModifierTapInterrupted(const CassotisModifierTap &tap, const Cassot
     if(!_startupKeys.empty()) { [self replayStartup]; return; }
     if(!_engine->connected()) { [self ensureReady]; [self restoreRememberedInputModeIfPending]; [self presentModeFeedback]; return; }
     [self presentModeFeedback];
+    if(_result.predictionMode==cassotis::PredictionMode::List) {
+        // A click in the system's menu bar need not reach the IMK client. The
+        // counter also covers menus owned by another process, without a global event tap.
+        uint32_t clicks=mouseDownCount();
+        if(clicks!=_predictionMouseDownCount && !NSPointInRect(NSEvent.mouseLocation,_panel.frame)) {
+            [self clearPrediction]; return;
+        }
+        _predictionMouseDownCount=clicks;
+        if(![self predictionPositionMatches]) [self clearPrediction];
+        return;
+    }
     if(!_result.pending) return;
     try {
         if(++_pollAttempts>120) { _result.pending=false; return; }
@@ -757,7 +913,31 @@ BOOL CassotisModifierTapInterrupted(const CassotisModifierTap &tap, const Cassot
             if(modifierOnly) { _settingsGesture=YES; return NO; }
             [self commit]; [self showSettings]; return YES;
         }
-        if(!release && event.type==NSEventTypeKeyDown) [self syncSurrounding];
+        if(_result.predictionToken && !release) {
+            bool configured=false;
+            for(const auto &shortcut:state.shortcuts)
+                if(!shortcut.disabled && shortcut.key==vk && shortcut.modifiers==(key.modifiers&7)) configured=true;
+            if(_result.predictionMode==cassotis::PredictionMode::List && !configured && state.predictionEnabled &&
+                !(key.modifiers&15) && [self predictionPositionMatches]) {
+                if(key.special==4) { [self clearPrediction]; return YES; }
+                if(key.special==10 || (key.special==9 && _result.selected>=0)) {
+                    _result.selected=std::clamp(_result.selected+(key.special==10?1:-1),0,(int)_result.candidates.size()-1);
+                    [_panel showResult:_result client:self.client]; return YES;
+                }
+                if(_result.selected>=0) {
+                    int slot=-1;
+                    if(key.special==3 || key.special==5) slot=_result.selected;
+                    else if(key.text.size()==1 && key.text[0]>='1' && key.text[0]<='5') slot=key.text[0]-'1';
+                    if(slot>=0 && (size_t)slot<_result.candidates.size()) { [self choosePrediction:slot]; return YES; }
+                }
+            }
+            [self clearPrediction];
+        }
+        if(!release && event.type==NSEventTypeKeyDown) {
+            if(state.predictionEnabled && state.mode==0 && _result.preedit.empty() && !key.special &&
+               key.text.size()==1 && isalpha((unsigned char)key.text[0])) [self capturePredictionPosition];
+            [self syncSurrounding];
+        }
         auto result=_engine->key(key);
         // English normally passes through to the client. If the OS supplied
         // an uppercase letter solely because of our mode key, insert the
@@ -785,6 +965,7 @@ BOOL CassotisModifierTapInterrupted(const CassotisModifierTap &tap, const Cassot
     } catch(...) { [self recover]; return NO; }
 }
 - (void)commit {
+    if(_result.predictionToken) [self clearPrediction];
     _decimalInput={};
     if(_committing || _result.preedit.empty()) return;
     _committing=YES;
@@ -811,6 +992,7 @@ BOOL CassotisModifierTapInterrupted(const CassotisModifierTap &tap, const Cassot
     } @finally { _committing=NO; }
 }
 - (void)cancel {
+    [self clearPrediction];
     _decimalInput={};
     [self cancelModeFeedback];
     [self clearStartup];
@@ -832,6 +1014,7 @@ BOOL CassotisModifierTapInterrupted(const CassotisModifierTap &tap, const Cassot
     } catch(...) { [self recover]; }
 }
 - (void)selectCandidate:(NSInteger)index {
+    if(_result.predictionMode==cassotis::PredictionMode::List) { [self choosePrediction:index]; return; }
     _decimalInput={};
     if(index==-2) {
         if(!_active || _result.rawInput.empty() || _result.preedit.empty() || !_engine->connected()) return;
@@ -866,13 +1049,20 @@ BOOL CassotisModifierTapInterrupted(const CassotisModifierTap &tap, const Cassot
         }
     } catch(...) { [self recover]; }
 }
+- (void)menuBeganTracking:(NSNotification *)notification {
+    (void)notification;
+    if(_result.predictionToken) [self clearPrediction];
+}
 - (NSMenu *)modeMenuWithTarget:(id)target action:(SEL)action {
+    // IMK serializes this menu during typing, simulating its opening as part
+    // of serialization. Actual menu tracking and user actions dismiss the list.
     NSMenu *menu=[[NSMenu alloc] initWithTitle:CassotisShortName()];
     menu.autoenablesItems=NO;
     try {
         cassotis::EngineClient control;
-        if(!control.connect(utf8(CassotisSocketPath()))) {
-            CassotisStartEngine(); throw std::runtime_error("engine unavailable");
+        if(!control.connect(utf8(_socketPath))) {
+            if([_socketPath isEqual:CassotisSocketPath()]) CassotisStartEngine();
+            throw std::runtime_error("engine unavailable");
         }
         auto state=control.state(false);
         NSArray *titles=@[state.mode==0?@"切换到英文":@"切换到中文",

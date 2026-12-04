@@ -1,0 +1,189 @@
+// Runs the production input session, panel and socket client against an AppKit
+// text view. The caller supplies the socket of a disposable helper.
+#import "InputSession.h"
+#import <Carbon/Carbon.h>
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+@interface BenchField : NSTextView
+@property(nonatomic) BOOL hideRange;
+@property(nonatomic) NSTimeInterval wroteAt;
+@end
+@implementation BenchField
+- (NSInteger)length { return (NSInteger)self.string.length; }
+- (NSString *)uniqueClientIdentifierString { return NSProcessInfo.processInfo.globallyUniqueString; }
+- (NSAttributedString *)attributedSubstringFromRange:(NSRange)range {
+    return self.hideRange ? nil : [self.textStorage attributedSubstringFromRange:range];
+}
+- (NSDictionary *)attributesForCharacterIndex:(NSUInteger)index lineHeightRectangle:(NSRect *)rect {
+    (void)index;
+    *rect=[self firstRectForCharacterRange:self.selectedRange actualRange:nullptr];
+    return @{};
+}
+// IMK and NSTextInputClient use different selector names for this method.
+- (void)setMarkedText:(id)text selectionRange:(NSRange)selection replacementRange:(NSRange)range {
+    [super setMarkedText:text selectedRange:selection replacementRange:range];
+}
+- (void)insertText:(id)text replacementRange:(NSRange)range {
+    [super insertText:text replacementRange:range];
+    self.wroteAt=NSProcessInfo.processInfo.systemUptime;
+}
+@end
+
+static void check(bool passed, const char *what) {
+    if(!passed) { std::fprintf(stderr,"FAIL: %s\n",what); std::exit(1); }
+}
+static BOOL key(CassotisInputSession *session, NSString *text, uint16_t code=0, NSEventModifierFlags flags=0) {
+    NSEvent *event=[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:flags
+        timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:0 context:nil characters:text
+        charactersIgnoringModifiers:text isARepeat:NO keyCode:code];
+    return [session handleEvent:event];
+}
+static NSButton *button(NSView *view, NSString *identifier) {
+    if([view isKindOfClass:NSButton.class] && [view.accessibilityIdentifier isEqual:identifier]) return (NSButton *)view;
+    for(NSView *child in view.subviews) {
+        NSButton *found=button(child,identifier);
+        if(found) return found;
+    }
+    return nil;
+}
+static void letters(CassotisInputSession *session, NSString *text) {
+    for(NSUInteger i=0;i<text.length;++i)
+        check(key(session,[text substringWithRange:NSMakeRange(i,1)]),"unhandled pinyin letter");
+}
+static void effort(CassotisInputSession *session, BenchField *field) {
+    letters(session,@"nuli");
+    check(key(session,@" ",kVK_Space),"pinyin selection");
+    check([field.string isEqual:@"努力"],"initial host commit");
+}
+static double percentile(std::vector<double> values) {
+    std::sort(values.begin(),values.end());
+    return values[(values.size()-1)*95/100];
+}
+int main(int argc, char **argv) { @autoreleasepool {
+    if(argc!=3) return 2;
+    [NSApplication sharedApplication];
+    NSString *expected=[NSString stringWithUTF8String:argv[1]];
+    check(![expected isEqual:CassotisSocketPath()] && [expected containsString:@"/cassotis-"],
+        "supply the private socket of a disposable helper");
+    cassotis::EngineClient admin;
+    check(admin.connect(expected.UTF8String),"private helper unavailable");
+    auto settings=admin.state(false);
+    settings.predictionEnabled=true; settings.mode=0; settings.scheme=0; admin.setState(settings);
+    NSWindow *window=[[NSWindow alloc] initWithContentRect:NSMakeRect(40,80,440,160)
+        styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    BenchField *field=[[BenchField alloc] initWithFrame:window.contentView.bounds];
+    field.identifier=@"scratch.one"; window.contentView=field;
+    [window makeFirstResponder:field];
+    CassotisInputSession *session=[[CassotisInputSession alloc] initWithSocketPath:expected];
+    auto blank=[&] {
+        [session deactivate]; field.string=@""; field.selectedRange=NSMakeRange(0,0);
+        field.hideRange=NO; [session activate:field];
+    };
+    blank(); letters(session,@"nuli");
+    const double firstSelection=NSProcessInfo.processInfo.systemUptime;
+    key(session,@" ",kVK_Space);
+    const double firstReady=NSProcessInfo.processInfo.systemUptime;
+    const double firstObserveMs=(firstReady-field.wroteAt)*1000, firstEndToEndMs=(firstReady-firstSelection)*1000;
+    check(session.panel.visible && [field.string isEqual:@"努力"],"prediction panel in AppKit");
+    check(key(session,@"\uF701",kVK_DownArrow),"enter list");
+    check(key(session,@"\r",kVK_Return),"accept highlighted item");
+    check([field.string isEqual:@"努力学习"],"keyboard choice appends to editor");
+    NSButton *oldButton=button(session.panel.contentView,@"candidate-0");
+    check(oldButton!=nil,"clickable successor button");
+    [oldButton sendAction:oldButton.action to:oldButton.target];
+    [oldButton sendAction:oldButton.action to:oldButton.target];
+    check([field.string isEqual:@"努力学习方法"],"stale double click");
+    [session selectCandidate:0]; check([field.string isEqual:@"努力学习方法就是"],"third list");
+    blank(); effort(session,field); letters(session,@"mingtian"); key(session,@" ",kVK_Space);
+    check([field.string isEqual:@"努力明天"],"ignore predictions and type a new word");
+    blank(); effort(session,field); field.selectedRange=NSMakeRange(1,0); [session selectCandidate:0];
+    check([field.string isEqual:@"努力"] && !session.panel.visible,"moved caret");
+    blank(); effort(session,field); field.selectedRange=NSMakeRange(0,1); [session selectCandidate:0];
+    check([field.string isEqual:@"努力"] && !session.panel.visible,"nonempty selection");
+    blank(); effort(session,field); field.string=@"外部"; field.selectedRange=NSMakeRange(2,0); [session selectCandidate:0];
+    check([field.string isEqual:@"外部"] && !session.panel.visible,"external same-length edit");
+    blank();
+    NSString *left=[@"😀" stringByAppendingString:[@"" stringByPaddingToLength:63 withString:@"甲" startingAtIndex:0]];
+    NSString *right=[[@"" stringByPaddingToLength:63 withString:@"乙" startingAtIndex:0] stringByAppendingString:@"😀"];
+    field.string=[left stringByAppendingString:right];
+    field.selectedRange=NSMakeRange(left.length,0);
+    letters(session,@"nuli"); key(session,@" ",kVK_Space); [session selectCandidate:0];
+    NSString *prefix=[left stringByAppendingString:@"努力学习"];
+    check([field.string isEqual:[prefix stringByAppendingString:right]] && session.panel.visible,
+          "insert in the middle with surrogate pairs at both readback boundaries");
+    NSString *changed=[prefix stringByAppendingString:[right stringByReplacingCharactersInRange:NSMakeRange(0,1) withString:@"丙"]];
+    field.string=changed; field.selectedRange=NSMakeRange(prefix.length,0); [session selectCandidate:0];
+    check([field.string isEqual:changed] && !session.panel.visible,"same-length edit to the right of an unchanged caret");
+    blank(); effort(session,field); field.hideRange=YES; [session selectCandidate:0];
+    check([field.string isEqual:@"努力"] && !session.panel.visible,"unreadable document");
+    blank(); effort(session,field); check(key(session,@"\x1b",kVK_Escape) && !session.panel.visible,"passive Escape");
+    blank(); effort(session,field); check(!key(session,@"1",kVK_ANSI_1) && !session.panel.visible,"passive digit");
+    blank(); effort(session,field);
+    NSMenu *inputMenu=[session modeMenuWithTarget:session action:@selector(toggle:)];
+    check(session.panel.visible,"IMK rebuilding its menu must preserve a published prediction");
+    [NSNotificationCenter.defaultCenter postNotificationName:NSMenuDidBeginTrackingNotification object:inputMenu];
+    check(!session.panel.visible,"opening the menu dismisses predictions");
+    auto down=[&] { check(key(session,@"\uF701",kVK_DownArrow),"enter or advance in prediction list"); };
+    blank(); effort(session,field); down();
+    check(key(session,@"3",kVK_ANSI_3) && [field.string isEqual:@"努力工作"],"select third item by number");
+    blank(); effort(session,field); down();
+    check(key(session,@"\uF700",kVK_UpArrow) && key(session,@" ",kVK_Space) &&
+          [field.string isEqual:@"努力学习"],"up at the first item and Space");
+    blank(); effort(session,field);
+    for(int i=0;i<7;++i) down();
+    check(key(session,@"\r",kVK_Return) && [field.string isEqual:@"努力做到"],"down stops at the last item");
+    blank(); effort(session,field); down();
+    check(!key(session,@"9",kVK_ANSI_9) && !session.panel.visible &&
+          [field.string isEqual:@"努力"],"invalid number still reaches the host");
+    // Match ordinary event handling and the field against the same session with
+    // prediction disabled. An unhandled key is then delivered by IMK to the host.
+    auto comparePassive=[&](NSString *text,uint16_t code,NSEventModifierFlags flags=0) {
+        auto result=[&](bool enabled) {
+            settings.predictionEnabled=enabled; admin.setState(settings);
+            blank(); effort(session,field);
+            check(session.panel.visible==enabled,"starting passive state");
+            BOOL handled=key(session,text,code,flags);
+            check(!session.panel.visible,"ordinary event dismisses the panel");
+            return @[@(handled),[field.string copy],[session.preedit copy]];
+        };
+        NSArray *with=result(true), *without=result(false);
+        check([with isEqual:without],"passive prediction changed ordinary key handling");
+    };
+    comparePassive(@" ",kVK_Space); comparePassive(@"\t",kVK_Tab); comparePassive(@"\r",kVK_Return);
+    comparePassive(@"\uF702",kVK_LeftArrow); comparePassive(@"\uF703",kVK_RightArrow);
+    comparePassive(@"\x7f",kVK_Delete); comparePassive(@".",kVK_ANSI_Period);
+    comparePassive(@"c",kVK_ANSI_C,NSEventModifierFlagCommand);
+    settings.predictionEnabled=true; admin.setState(settings);
+    blank(); effort(session,field); [session deactivate]; [session selectCandidate:0];
+    check([field.string isEqual:@"努力"] && !session.panel.visible,"focus change");
+    blank(); effort(session,field);
+    NSButton *previousFieldButton=button(session.panel.contentView,@"candidate-0");
+    BenchField *other=[[BenchField alloc] initWithFrame:field.frame]; other.string=@"努力";
+    other.selectedRange=field.selectedRange;
+    [session activate:other];
+    [previousFieldButton sendAction:previousFieldButton.action to:previousFieldButton.target];
+    check([other.string isEqual:@"努力"] && [field.string isEqual:@"努力"],"same text in another input client");
+    std::vector<double> afterInsert, endToEnd, painted;
+    const int runs=std::max(1,std::atoi(argv[2]));
+    for(int i=0;i<runs;++i) { @autoreleasepool {
+        blank(); letters(session,@"nuli");
+        // Give AppKit a normal run-loop transaction between user operations.
+        [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+        const double start=NSProcessInfo.processInfo.systemUptime;
+        key(session,@" ",kVK_Space);
+        check(session.panel.visible && [field.string isEqual:@"努力"],"displayable prediction");
+        const double ready=NSProcessInfo.processInfo.systemUptime;
+        afterInsert.push_back((ready-field.wroteAt)*1000);
+        endToEnd.push_back((ready-start)*1000);
+        [session.panel displayIfNeeded];
+        painted.push_back((NSProcessInfo.processInfo.systemUptime-field.wroteAt)*1000);
+    }}
+    [session deactivate]; [window orderOut:nil];
+    std::printf("{\"samples\":%d,\"insert_to_panel_p95_ms\":%.3f,\"key_to_panel_p95_ms\":%.3f,"
+        "\"forced_display_p95_ms\":%.3f,\"first_insert_to_panel_ms\":%.3f,\"first_key_to_panel_ms\":%.3f}\n",
+        runs,percentile(afterInsert),percentile(endToEnd),percentile(painted),firstObserveMs,firstEndToEndMs);
+    return 0;
+}}

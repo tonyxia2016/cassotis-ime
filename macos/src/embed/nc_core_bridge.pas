@@ -48,6 +48,8 @@ const
 var
     g_service: TncEngineService = nil;
     g_dispatcher: TncIpcDispatcher = nil;
+    // Only an undersized read keeps a frame. A retry copies the original answer.
+    g_pending_request, g_pending_reply: TBytes;
     g_last_error: UTF8String = '';
 
 procedure set_error(const text: string);
@@ -122,11 +124,28 @@ begin
             set_error(decode_error);
             Exit(c_err_frame);
         end;
-        g_dispatcher.DispatchRequest(envelope, answer);
-        reply := nc_encode_ipc_frame(answer);
+        if (Length(g_pending_request) = Length(frame)) and
+            CompareMem(@frame[0], Pointer(g_pending_request), Length(frame)) then
+            reply := g_pending_reply
+        else
+        begin
+            g_pending_request := nil;
+            g_pending_reply := nil;
+            g_dispatcher.DispatchRequest(envelope, answer);
+            reply := nc_encode_ipc_frame(answer);
+        end;
         Result := Length(reply);
         if (response <> nil) and (Cardinal(Result) <= response_capacity) then
+        begin
             Move(reply[0], response^, Result);
+            g_pending_request := nil;
+            g_pending_reply := nil;
+        end
+        else
+        begin
+            g_pending_request := frame;
+            g_pending_reply := reply;
+        end;
     except
         on E: Exception do
         begin
@@ -326,6 +345,8 @@ end;
 procedure cassotis_core_close; cdecl;
 begin
     try
+        g_pending_request := nil;
+        g_pending_reply := nil;
         FreeAndNil(g_dispatcher);
         FreeAndNil(g_service);
     except

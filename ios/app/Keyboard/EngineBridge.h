@@ -10,6 +10,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, copy) NSString *commit;
 @property(nonatomic, copy) NSArray<NSString *> *candidates;
 @property(nonatomic) BOOL handled;
+@property(nonatomic) uint8_t predictionMode;
+@property(nonatomic) uint64_t predictionToken;
+@property(nonatomic) uint64_t revision;
 // The engine has more for this key: poll when idle (char_lm_deferred).
 @property(nonatomic) BOOL pending;
 // The engine's candidate page and page count: more pages follow when
@@ -40,6 +43,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic) int32_t inputMode;        // 0 Chinese, 1 English
 @property(nonatomic) BOOL fullWidth;
 @property(nonatomic) BOOL chinesePunctuation;
+@property(nonatomic) BOOL predictionEnabled;
 @property(nonatomic) BOOL autoEnglish;         // an uppercase letter starts English
 @property(nonatomic) int32_t scheme;           // 0 full pinyin, 1–6 shuangpin (TncPinyinInputScheme)
 @property(nonatomic) uint32_t fuzzyRules;      // TncFuzzyPinyinRule bits; fuzzy is on when any is set
@@ -64,6 +68,11 @@ NS_ASSUME_NONNULL_BEGIN
                        userDictionary:(NSString *)userDictionary
                             resources:(NSString *)resources
                                  data:(NSString *)data;
+- (CassotisKeyResult *)observePrediction:(uint64_t)token epoch:(uint64_t)epoch sequence:(uint64_t)sequence
+                                leftText:(NSString *)text;
+- (CassotisKeyResult *)choosePrediction:(uint64_t)token epoch:(uint64_t)epoch sequence:(uint64_t)sequence
+                               revision:(uint64_t)revision slot:(int32_t)slot expected:(NSString *)expected;
+- (void)cancelPrediction:(uint64_t)token epoch:(uint64_t)epoch sequence:(uint64_t)sequence;
 - (CassotisKeyResult *)pressText:(NSString *)text;
 - (CassotisKeyResult *)pressSpecial:(uint16_t)special;
 // Takes the result's completion: the key macOS does it with, Tab or ` as the

@@ -56,6 +56,8 @@ type
           in the language-model rerank only, not in the immediate choice. }
         function lookup_one_key_completion_extras(const pinyin_prefix: string;
             out results: TncOneKeyCompletionList): Boolean; virtual;
+        function lookup_post_commit_candidates(const anchor_path: string;
+            out results: TncLongOneKeyCompletionList): Boolean; virtual;
         function lookup_long_one_key_completions(const anchor_path: string;
             out results: TncLongOneKeyCompletionList): Boolean; virtual;
         function lookup_long_one_key_completions_by_text(
@@ -318,6 +320,13 @@ begin
             results[idx].source := okcs_user_exact;
     end;
     Result := Length(results) > 0;
+end;
+
+function TncDictionaryProvider.lookup_post_commit_candidates(const anchor_path: string;
+    out results: TncLongOneKeyCompletionList): Boolean;
+begin
+    results := nil;
+    Result := False;
 end;
 
 function TncDictionaryProvider.lookup_long_one_key_completions(

@@ -35,6 +35,8 @@ final class KeyboardViewController: CommandKeyboardController {
       button.tag = index
       button.titleLabel?.font = .systemFont(ofSize: 19)
       button.titleLabel?.lineBreakMode = .byTruncatingTail
+      button.addTarget(self, action: #selector(candidateDown(_:)), for: .touchDown)
+      button.addTarget(self, action: #selector(candidateCancelled), for: [.touchCancel, .touchUpOutside])
       button.addTarget(self, action: #selector(candidateTapped(_:)), for: .touchUpInside)
       button.isHidden = true
       candidateButtons.append(button)
@@ -92,8 +94,14 @@ final class KeyboardViewController: CommandKeyboardController {
   @objc private func spaceTapped() { pressSpecial(5, fallback: " ") }
   @objc private func returnTapped() { pressSpecial(3, fallback: "\n") }
   @objc private func deleteTapped() { pressDelete() }
+  private var touchGeneration: Int?
+  @objc private func candidateCancelled() { touchGeneration = nil }
+  @objc private func candidateDown(_ sender: UIButton) { touchGeneration = candidateGeneration }
   @objc private func candidateTapped(_ sender: UIButton) {
-    if sender.tag < candidates.count { pickCandidate(sender.tag) }
+    defer { touchGeneration = nil }
+    if (touchGeneration == nil || touchGeneration == candidateGeneration) && sender.tag < candidates.count {
+      pickCandidate(sender.tag)
+    }
   }
 
   // Five buttons, no scrolling: the measurement floor needs no more.

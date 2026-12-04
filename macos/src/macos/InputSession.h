@@ -72,6 +72,7 @@ NSRect CassotisInputModeFrameAtCaret(NSRect caret, NSSize size, NSRect visible,
 @end
 
 @interface CassotisInputSession : NSObject
+- (instancetype)initWithSocketPath:(NSString *)path;
 @property(nonatomic, strong, nullable) id client;
 @property(nonatomic, readonly) NSString *preedit;
 @property(nonatomic, readonly) CassotisCandidatePanel *panel;

@@ -21,6 +21,9 @@ static NSString *ns(const std::string &text) {
 }
 static CassotisKeyResult *wrap(const Result &r) {
     CassotisKeyResult *o = [CassotisKeyResult new];
+    o.predictionMode = uint8_t(r.predictionMode);
+    o.predictionToken = r.predictionToken;
+    o.revision = r.candidateRevision;
     o.preedit = ns(r.preedit);
     o.commit = ns(r.commit);
     o.handled = r.handled;
@@ -200,6 +203,19 @@ static CassotisKeyResult *wrap(const Result &r) {
     Key k; k.text = std::to_string(slot + 1);
     return [self keyResult:k label:"select"];
 }
+- (CassotisKeyResult *)observePrediction:(uint64_t)token epoch:(uint64_t)epoch sequence:(uint64_t)sequence
+                                leftText:(NSString *)text {
+    try { return wrap(_client.observePrediction(token, epoch, sequence, text.UTF8String)); }
+    catch (const std::exception &) { return wrap({}); }
+}
+- (CassotisKeyResult *)choosePrediction:(uint64_t)token epoch:(uint64_t)epoch sequence:(uint64_t)sequence
+                               revision:(uint64_t)revision slot:(int32_t)slot expected:(NSString *)expected {
+    try { return wrap(_client.choosePrediction(token, epoch, sequence, revision, slot, expected.UTF8String)); }
+    catch (const std::exception &) { return wrap({}); }
+}
+- (void)cancelPrediction:(uint64_t)token epoch:(uint64_t)epoch sequence:(uint64_t)sequence {
+    try { _client.cancelPrediction(token, epoch, sequence); } catch (const std::exception &) {}
+}
 - (CassotisKeyResult *)pressText:(NSString *)text {
     return [self pressText:text precedingDigit:0];
 }
@@ -223,6 +239,8 @@ static CassotisKeyResult *wrap(const Result &r) {
         }
     } catch (const std::exception &e) { NSLog(@"commit: %s", e.what()); [self forget]; r = Result(); }
     r.commit = committed;
+    r.predictionMode = PredictionMode::None;
+    r.predictionToken = 0;
     return wrap(r);
 }
 - (int32_t)inputMode {
@@ -285,6 +303,7 @@ static CassotisKeyResult *wrap(const Result &r) {
         o.fullWidth = (s.flags & 1) != 0;           // c_state_flag_full_width
         o.chinesePunctuation = (s.flags & 2) != 0;  // c_state_flag_punctuation_full_width
         o.autoEnglish = s.autoEnglish;
+        o.predictionEnabled = s.predictionEnabled;
         o.scheme = s.scheme;
         o.fuzzyRules = (s.flags & 4) ? s.fuzzy : 0; // c_state_flag_fuzzy_pinyin_enabled
         return o;
@@ -298,6 +317,7 @@ static CassotisKeyResult *wrap(const Result &r) {
                           (o.fuzzyRules ? 4 : 0));
         s.fuzzy = o.fuzzyRules & 2047u;  // eleven rules
         s.autoEnglish = o.autoEnglish;
+        s.predictionEnabled = o.predictionEnabled;
         s.scheme = uint8_t(std::clamp(o.scheme, 0, 6));
         _client.setState(s);
         [self forget];

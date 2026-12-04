@@ -9,7 +9,7 @@ interface
 uses
     Contnrs,
     nc_types,
-    nc_candidate_paging;
+    nc_candidate_paging, nc_post_commit_prediction;
 
 type
     TncEngineContext = class
@@ -39,11 +39,14 @@ type
         FModifierShortcutAction: TncShortcutAction;
         FModifierShortcutKeyCode: Word;
     public
+        Prediction: TncPostCommitPrediction;
+        PredictionCapable: Boolean;
         LongCompletionPending, OneKeyRerankPending, LearnedCandidatesInvalid: Boolean;
         // The last key ran without the character LM; the next poll reruns its
         // candidates with it (char_lm_deferred).
         CharLmRerankPending: Boolean;
         constructor Create(const context_id: QWord);
+        destructor Destroy; override;
         function AdvanceGeneration(const generation_id: QWord): Boolean;
         procedure Reset;
         procedure ClearComposition;
@@ -103,6 +106,7 @@ type
         function Remove(const context_id: QWord): Boolean;
         function Find(const context_id: QWord): TncEngineContext;
         procedure Clear;
+        procedure ClearPredictions;
         procedure ClearCompositions;
         procedure InvalidateLearnedCandidates;
         function Count: Integer;
@@ -115,11 +119,18 @@ var NextContextInstance: QWord = 0;
 constructor TncEngineContext.Create(const context_id: QWord);
 begin
     inherited Create;
+    Prediction := TncPostCommitPrediction.Create;
     Inc(NextContextInstance);
     FInstanceId := NextContextInstance;
     FId := context_id;
     FGeneration := 0;
     Reset;
+end;
+
+destructor TncEngineContext.Destroy;
+begin
+    Prediction.Free;
+    inherited Destroy;
 end;
 
 function TncEngineContext.AdvanceGeneration(const generation_id: QWord): Boolean;
@@ -149,6 +160,7 @@ end;
 
 procedure TncEngineContext.ClearComposition;
 begin
+    Prediction.Clear;
     LearnedCandidatesInvalid := False;
     LongCompletionPending := False;
     OneKeyRerankPending := False;
@@ -382,6 +394,12 @@ end;
 procedure TncEngineContextRegistry.Clear;
 begin
     FItems.Clear;
+end;
+
+procedure TncEngineContextRegistry.ClearPredictions;
+var i: Integer;
+begin
+    for i := 0 to FItems.Count - 1 do TncEngineContext(FItems[i]).Prediction.Clear;
 end;
 
 procedure TncEngineContextRegistry.ClearCompositions;

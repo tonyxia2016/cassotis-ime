@@ -15,7 +15,7 @@ const
     c_ipc_engine_state_fuzzy_schema_version = 2;
     c_ipc_engine_state_shortcuts_schema_version = 3;
     c_ipc_engine_state_page_size_schema_version = 4;
-    c_ipc_engine_state_schema_version = 9;
+    c_ipc_engine_state_schema_version = 10;
     c_ipc_payload_max_text_bytes = 1024 * 1024;
     c_ipc_payload_max_candidates = 256;
 
@@ -74,15 +74,20 @@ function nc_try_decode_remove_candidate_payload(const payload: TBytes;
     out candidate_index: Integer;
     out expected_query, expected_text, expected_comment, error_text: string): Boolean;
 
+function nc_try_decode_prediction(const payload: TBytes; operation: TncPredictionOperation;
+    out action: TncPredictionAction; out error_text: string): Boolean;
+
 function nc_encode_engine_result_payload(const engine_result: TncEngineResult):
     TBytes;
 function nc_try_decode_engine_result_payload(const payload: TBytes;
     out engine_result: TncEngineResult; out error_text: string): Boolean;
 
 function nc_encode_engine_state_payload(const state: TncIpcEngineState;
-    const include_custom_phrases: Boolean = True): TBytes;
+    const include_custom_phrases: Boolean = True; const prediction_capable: Boolean = False): TBytes;
 function nc_try_decode_engine_state_payload(const payload: TBytes;
-    out state: TncIpcEngineState; out error_text: string): Boolean;
+    out state: TncIpcEngineState; out error_text: string): Boolean; overload;
+function nc_try_decode_engine_state_payload(const payload: TBytes;
+    out state: TncIpcEngineState; out error_text: string; out includes_phrases: Boolean): Boolean; overload;
 
 function nc_encode_error_payload(const error_code: Cardinal;
     const error_message: string): TBytes;
@@ -1006,6 +1011,30 @@ begin
             end;
 end;
 
+function nc_try_decode_prediction(const payload: TBytes; operation: TncPredictionOperation;
+    out action: TncPredictionAction; out error_text: string): Boolean;
+var reader: TncIpcPayloadReader;
+begin
+    action := Default(TncPredictionAction);
+    reader := TncIpcPayloadReader.Create(payload);
+    try
+        Result := (Length(payload) <= 4200) and ReadPayloadHeader(reader) and
+            reader.ReadUInt64(action.token) and (action.token <> 0) and
+            reader.ReadUInt64(action.epoch) and (action.epoch <> 0) and
+            reader.ReadUInt64(action.sequence) and (action.sequence <> 0);
+        if Result and (operation = po_choose) then
+            Result := reader.ReadUInt64(action.revision) and (action.revision <> 0) and
+                reader.ReadInt32(action.slot) and (action.slot >= 0) and (action.slot < 5);
+        if Result and (operation <> po_cancel) then
+            Result := reader.ReadString(action.text) and (action.text <> '') and (Length(action.text) <= 1024);
+        if Result and (operation = po_choose) then Result := Length(action.text) <= 12;
+        if not Result then reader.SetError('Invalid prediction action');
+        Result := reader.Finish(error_text) and Result;
+    finally
+        reader.Free;
+    end;
+end;
+
 function nc_encode_engine_result_payload(const engine_result: TncEngineResult):
     TBytes;
 var
@@ -1035,6 +1064,7 @@ begin
                 raise EncIpcPayloadError.Create('Invalid debug context snapshot');
             schema_version := 7;
         end;
+        if engine_result.prediction_mode <> pm_none then schema_version := 8;
         if (engine_result.selection_keys <> '') and (engine_result.selection_keys <> 'abcd') and
             (engine_result.selection_keys <> '123456789') then
             raise EncIpcPayloadError.Create('Invalid candidate selection keys');
@@ -1113,6 +1143,11 @@ begin
             writer.WriteByte(0);
             writer.WriteString(engine_result.debug_context_text);
         end;
+        if schema_version = 8 then
+        begin
+            writer.WriteByte(Ord(engine_result.prediction_mode));
+            writer.WriteUInt64(engine_result.prediction_token);
+        end;
         Result := writer.Finish;
     finally
         writer.Free;
@@ -1127,7 +1162,7 @@ var
     warning_count: Cardinal;
     warning_index, last_end: Integer;
     span: TncPreeditWarningSpan;
-    warning_reserved, completion_source, debug_source, debug_reserved: Byte;
+    warning_reserved, completion_source, debug_source, debug_reserved, prediction_mode: Byte;
     result_flags: Byte;
     candidate_count: Cardinal;
     candidate_index: Integer;
@@ -1142,7 +1177,7 @@ begin
     reader := TncIpcPayloadReader.Create(payload);
     try
         Result := ReadPayloadHeaderVersion(reader, version) and
-            ((version >= 1) and (version <= 7)) and
+            ((version >= 1) and (version <= 8)) and
             reader.ReadBoolean(engine_result.handled) and
             reader.ReadUInt16(reserved16) and reader.ReadByte(result_flags) and
             reader.ReadInt32(engine_result.selected_index) and
@@ -1155,7 +1190,7 @@ begin
             reader.ReadString(engine_result.completion_text) and
             reader.ReadString(engine_result.error_text) and
             reader.ReadUInt32(candidate_count);
-        if (version < 1) or (version > 7) then
+        if (version < 1) or (version > 8) then
             reader.SetError('Unsupported engine result version');
         if Result and ((reserved16 <> 0) or
             ((result_flags and not c_engine_result_known_flags) <> 0)) then
@@ -1310,6 +1345,21 @@ begin
             end;
             if not Result then reader.SetError('Invalid debug context');
         end;
+        if Result and (version = 8) then
+        begin
+            Result := reader.ReadByte(prediction_mode) and (prediction_mode in [1..3]) and
+                reader.ReadUInt64(engine_result.prediction_token) and (engine_result.prediction_token <> 0);
+            if Result then
+            begin
+                engine_result.prediction_mode := TncPredictionMode(prediction_mode);
+                if engine_result.prediction_mode = pm_list then
+                    Result := (candidate_count in [1..5]) and (engine_result.page_count = 1) and
+                        (engine_result.selected_index = -1) and (engine_result.commit_text = '')
+                else Result := engine_result.commit_text <> '';
+                Result := Result and (engine_result.preedit_text = '');
+            end;
+            if not Result then reader.SetError('Invalid prediction result');
+        end;
         Result := Result and reader.Finish(error_text);
         if not Result then
         begin
@@ -1322,7 +1372,7 @@ begin
 end;
 
 function nc_encode_engine_state_payload(const state: TncIpcEngineState;
-    const include_custom_phrases: Boolean): TBytes;
+    const include_custom_phrases: Boolean; const prediction_capable: Boolean): TBytes;
 var
     writer: TncIpcPayloadWriter;
     flags, disabled_mask: Byte;
@@ -1331,8 +1381,9 @@ var
 begin
     writer := TncIpcPayloadWriter.Create;
     try
-        if include_custom_phrases then
-            WritePayloadHeaderVersion(writer, c_ipc_engine_state_schema_version)
+        if prediction_capable then WritePayloadHeaderVersion(writer, 10)
+        else if include_custom_phrases then
+            WritePayloadHeaderVersion(writer, 9)
         else
             WritePayloadHeaderVersion(writer, 8);
         writer.WriteByte(Ord(state.input_mode));
@@ -1373,6 +1424,11 @@ begin
         writer.WriteByte(0);
         writer.WriteUInt16(0);
         writer.WriteString(nc_normalize_punctuation_ascii_symbols(state.punctuation_ascii_symbols));
+        if prediction_capable then
+        begin
+            writer.WriteBoolean(state.prediction_enabled);
+            writer.WriteBoolean(include_custom_phrases);
+        end;
         if include_custom_phrases then
         begin
             writer.WriteUInt32(Length(state.custom_phrases));
@@ -1390,6 +1446,13 @@ end;
 
 function nc_try_decode_engine_state_payload(const payload: TBytes;
     out state: TncIpcEngineState; out error_text: string): Boolean;
+var includes_phrases: Boolean;
+begin
+    Result := nc_try_decode_engine_state_payload(payload, state, error_text, includes_phrases);
+end;
+
+function nc_try_decode_engine_state_payload(const payload: TBytes;
+    out state: TncIpcEngineState; out error_text: string; out includes_phrases: Boolean): Boolean;
 var
     phrase_count: Cardinal;
     phrase_index: Integer;
@@ -1470,7 +1533,10 @@ begin
                 (state.punctuation_ascii_symbols = nc_normalize_punctuation_ascii_symbols(state.punctuation_ascii_symbols));
             if not Result then reader.SetError('Invalid punctuation or English preference');
         end;
-        if Result and (version >= 9) then
+        includes_phrases := version = 9;
+        if Result and (version = 10) then
+            Result := reader.ReadBoolean(state.prediction_enabled) and reader.ReadBoolean(includes_phrases);
+        if Result and includes_phrases then
         begin
             Result := reader.ReadUInt32(phrase_count);
             if Result and (phrase_count > c_custom_phrase_max_count) then

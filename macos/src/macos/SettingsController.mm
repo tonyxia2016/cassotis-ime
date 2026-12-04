@@ -68,7 +68,7 @@ static BOOL CassotisSettingsFieldKey(NSControl *control,NSEvent *event) {
     NSPopUpButton *_scheme, *_dictionary, *_pageKeys, *_completionKey, *_pageSize, *_theme, *_punctuationPreset;
     NSSlider *_fontSize;
     NSTextField *_fontSizeLabel, *_status, *_punctuationSymbols;
-    NSButton *_fullWidth, *_punctuation, *_decimalPeriod, *_fuzzy, *_retry, *_resetAppearance, *_logging, *_debugMode, *_expandCandidates, *_rememberMode, *_autoEnglish;
+    NSButton *_fullWidth, *_punctuation, *_decimalPeriod, *_fuzzy, *_retry, *_resetAppearance, *_logging, *_debugMode, *_expandCandidates, *_rememberMode, *_autoEnglish, *_prediction;
     NSButton *_importWords, *_clearLearning, *_modeHint, *_cloudEnabled;
     NSTextField *_cloudStatus;
     BOOL _importing;
@@ -215,6 +215,7 @@ static BOOL CassotisSettingsFieldKey(NSControl *control,NSEvent *event) {
     _fullWidth=[self check:@"使用全角输入" identifier:@"full-width"];
     _punctuation=[self check:@"使用中文标点" identifier:@"chinese-punctuation"];
     _decimalPeriod=[self check:@"连续输入数字后，句号使用小数点" identifier:@"decimal-period-after-digit"];
+    _prediction=[self check:@"中文持续联想" identifier:@"post-commit-prediction"];
     _autoEnglish=[self check:@"识别英文单词，空格上屏" identifier:@"auto-english"];
     _autoEnglish.toolTip=@"中文全拼、半角输入时生效；保留大小写，中文候选编号不变。";
     _punctuationSymbols=[[CassotisSettingsTextField alloc] init]; _punctuationSymbols.delegate=self;
@@ -229,7 +230,7 @@ static BOOL CassotisSettingsFieldKey(NSControl *control,NSEvent *event) {
     // engine is unavailable and is never sent over IPC.
     _rememberMode=[self check:@"按应用记住中英文状态" identifier:@"remember-input-mode"];
     _rememberMode.action=@selector(rememberModeChanged:);
-    [self section:@"常规" views:@[[self card:@[[self row:@"语言" control:_dictionary],[self row:@"拼音方案" control:_scheme],_autoEnglish,_fullWidth,_rememberMode]],
+    [self section:@"常规" views:@[[self card:@[[self row:@"语言" control:_dictionary],[self row:@"拼音方案" control:_scheme],_autoEnglish,_prediction,_fullWidth,_rememberMode]],
         [self card:@[_punctuation,_decimalPeriod,[self row:@"保持半角的符号" control:_punctuationSymbols],[self row:@"标点预设" control:_punctuationPreset]]],
         [self hint:@"按 Space 或数字键选词，Enter 提交拼音原文，Esc 取消输入。单独按下并释放 Shift 切换中英文；开启「按应用记住中英文状态」后，每个应用各自保留上次的选择。"]]];
 
@@ -583,6 +584,7 @@ static BOOL CassotisSettingsFieldKey(NSControl *control,NSEvent *event) {
         if(!engine.connect(CassotisSocketPath().UTF8String)) throw std::runtime_error("正在读取设置，请稍候…");
         _state=engine.state(); _ready=YES;
         [_customPhrases setPhrases:_state.customPhrases];
+        _prediction.state=_state.predictionEnabled?NSControlStateValueOn:NSControlStateValueOff;
         _autoEnglish.state=_state.autoEnglish?NSControlStateValueOn:NSControlStateValueOff;
         _punctuationSymbols.stringValue=[NSString stringWithUTF8String:_state.punctuationASCII.c_str()];
         [_scheme selectItemAtIndex:_state.scheme]; [_dictionary selectItemAtIndex:_state.dictionary];
@@ -611,6 +613,7 @@ static BOOL CassotisSettingsFieldKey(NSControl *control,NSEvent *event) {
     // Do not present placeholder engine state as editable user preferences.
     for(NSControl *control in @[_scheme,_dictionary,_pageKeys,_completionKey,_pageSize,_theme,_fontSize,
         _fontFamily,_fullWidth,_punctuation,_fuzzy,_resetAppearance,_expandCandidates,_autoEnglish,_debugMode]) control.enabled=_ready;
+    _prediction.enabled=_ready && _state.predictionCapable;
     _decimalPeriod.enabled=_ready && _punctuation.state!=0;
     [self updatePunctuationControls];
     for(NSButton *control in _shortcutEnabled) control.enabled=_ready;
@@ -646,6 +649,7 @@ static BOOL CassotisSettingsFieldKey(NSControl *control,NSEvent *event) {
     auto state=_state;
     state.includesCustomPhrases=false; // Ordinary settings edits preserve the current engine phrase list.
     state.autoEnglish=_autoEnglish.state!=0;
+    state.predictionEnabled=_prediction.state!=0;
     state.scheme=(uint8_t)_scheme.indexOfSelectedItem; state.dictionary=(uint8_t)_dictionary.indexOfSelectedItem;
     state.pageKeys=(uint8_t)_pageKeys.indexOfSelectedItem; state.completionKey=(uint8_t)_completionKey.indexOfSelectedItem;
     state.pageSize=(uint8_t)(_pageSize.indexOfSelectedItem+3);
@@ -668,7 +672,11 @@ static BOOL CassotisSettingsFieldKey(NSControl *control,NSEvent *event) {
     try {
         cassotis::EngineClient engine;
         if(!engine.connect(CassotisSocketPath().UTF8String)) throw std::runtime_error("引擎暂不可用，设置尚未保存。");
-        engine.setState(state); _state=state;
+        engine.setState(state);
+        if(_state.predictionEnabled!=state.predictionEnabled)
+            [NSNotificationCenter.defaultCenter postNotificationName:@"CassotisPredictionPreferenceChanged"
+                object:@(state.predictionEnabled)];
+        _state=state;
         NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
         [defaults setInteger:_theme.indexOfSelectedItem forKey:@"CandidateTheme"];
         [defaults setDouble:[self selectedFontSize] forKey:@"CandidateFontSize"];

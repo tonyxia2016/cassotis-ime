@@ -47,7 +47,10 @@ type
         { Another connection changed the user dictionary (iCloud sync merged
           other devices' learning): reread it and drop what was built from it.
           No payload; a composition in progress stays. }
-        imt_user_data_changed
+        imt_user_data_changed,
+        imt_prediction_observed,
+        imt_choose_prediction,
+        imt_cancel_prediction
     );
 
     TncIpcEnvelope = record

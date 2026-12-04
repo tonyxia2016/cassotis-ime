@@ -17,6 +17,8 @@ mkdir -p "$units"
 # settings as macos/scripts/build_fpc.sh.
 args=(-n -Paarch64 -Mdelphiunicode -FcUTF8 -CF64 -vm2091 -vm4110 -O2 -g- -Si -Sh
       -vew -Cn -dCASSOTIS_EMBEDDED "-FE$out" "-FU$units")
+# Enabled by default only in a build that has passed the release gates.
+if [[ "${CASSOTIS_PREDICTION_DEFAULT_ON:-0}" == 1 ]]; then args+=(-dCASSOTIS_PREDICTION_DEFAULT_ON); fi
 case "$platform" in
     ios)
         sdk="$(xcrun --sdk iphoneos --show-sdk-path)"

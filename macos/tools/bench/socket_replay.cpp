@@ -20,11 +20,13 @@
 // Build: xcrun clang++ -std=c++20 -O2 tools/bench/socket_replay.cpp
 //        src/macos/EngineClient.cpp -o build/socket_replay
 #include "../../src/macos/EngineClient.hpp"
+#include "prediction_replay.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
+#include <iomanip>
 #include <string>
 #include <thread>
 #include <vector>
@@ -63,21 +65,24 @@ std::string field(std::string text) {
 }
 
 int main(int argc, char **argv) {
-    std::string socket, corpus, label = "socket", output, completions;
-    unsigned maxKeys = 1519;
+    std::string socket, corpus, label = "socket", output, completions, tracePath;
+    unsigned maxKeys = 1519, predictionRuns = 0;
     long paceMicros = 170000, settleMillis = 0;
     for (int i = 1; i + 1 < argc; i += 2) {
         std::string name = argv[i], value = argv[i + 1];
-        if (name == "--socket") socket = value;
+        if (name == "--prediction-replay") predictionRuns = unsigned(std::stoul(value));
+        else if (name == "--socket") socket = value;
         else if (name == "--corpus") corpus = value;
         else if (name == "--keys") maxKeys = unsigned(std::stoul(value));
         else if (name == "--pace-us") paceMicros = std::stol(value);
         else if (name == "--settle-ms") settleMillis = std::stol(value);
+        else if (name == "--input-trace") tracePath = value;
         else if (name == "--completions") completions = value;
         else if (name == "--label") label = value;
         else if (name == "--output") output = value;
         else { std::fprintf(stderr, "unknown option %s\n", name.c_str()); return 2; }
     }
+    if (predictionRuns) return runPredictionReplay(socket, predictionRuns);
     auto rows = load(corpus);
     if (socket.empty() || rows.empty()) { std::fprintf(stderr, "need --socket and --corpus\n"); return 2; }
     EngineClient client;
@@ -91,6 +96,11 @@ int main(int argc, char **argv) {
     bool pending = false;
     Result shown;  // what the input method would draw: a key's result, then each poll's
     auto ready = clock_type::now();
+    std::ofstream trace;
+    if (!tracePath.empty()) {
+        trace.open(tracePath);
+        if (!trace) { std::fprintf(stderr, "could not open input trace\n"); return 2; }
+    }
     std::ofstream log;
     if (!completions.empty()) log.open(completions);
 
@@ -147,6 +157,19 @@ int main(int argc, char **argv) {
             log << sentences << '\t' << keys << '\t' << field(shown.preedit) << '\t'
                 << field(shown.candidates.empty() ? "" : shown.candidates.front().text) << '\t'
                 << field(shown.completion) << '\t' << int(shown.completionSource) << '\n';
+        if (trace.is_open()) {
+            trace << keys << ' ' << r.handled << ' ' << std::quoted(r.commit) << ' '
+                  << std::quoted(shown.preedit) << ' ' << std::quoted(shown.query) << ' '
+                  << std::quoted(shown.completion) << ' ' << int(shown.completionSource) << ' '
+                  << shown.selected << ' ' << shown.page << ' ' << shown.pages;
+            for (const auto &candidate : shown.candidates)
+                trace << ' ' << std::quoted(candidate.text) << ' ' << std::quoted(candidate.comment)
+                      << ' ' << int(candidate.source) << ' ' << int(candidate.kind);
+            trace << '\n';
+            // A manual typist ignores the menu drawn after the normal commit.
+            if (r.predictionMode == PredictionMode::Commit)
+                client.observePrediction(r.predictionToken, sentences + 1, keys, r.commit);
+        }
         return r;
     };
 

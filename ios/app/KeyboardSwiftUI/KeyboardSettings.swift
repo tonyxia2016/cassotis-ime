@@ -14,6 +14,7 @@ extension KeyboardViewController {
     static let cloudSync: Int32 = 402
     static let fullWidth: Int32 = 2
     static let chinesePunctuation: Int32 = 3
+    static let prediction: Int32 = 6
     static let autoEnglish: Int32 = 4
     static let english: Int32 = 5
     static let firstScheme: Int32 = 100
@@ -41,6 +42,7 @@ extension KeyboardViewController {
       s.inputMode = Int32(rememberedMode)
       s.fullWidth = saved["fullWidth"] == 1
       s.chinesePunctuation = (saved["chinesePunctuation"] ?? 1) == 1
+      s.predictionEnabled = saved["prediction"] == 1
       s.autoEnglish = (saved["autoEnglish"] ?? 1) == 1
       s.scheme = Int32(saved["scheme"] ?? 0)
       s.fuzzyRules = UInt32(saved["fuzzyRules"] ?? 0)
@@ -51,6 +53,7 @@ extension KeyboardViewController {
         [
           "fullWidth": newValue.fullWidth ? 1 : 0,
           "chinesePunctuation": newValue.chinesePunctuation ? 1 : 0,
+          "prediction": newValue.predictionEnabled ? 1 : 0,
           "autoEnglish": newValue.autoEnglish ? 1 : 0, "scheme": Int(newValue.scheme),
           "fuzzyRules": Int(newValue.fuzzyRules),
         ], forKey: settingsKey)
@@ -101,6 +104,7 @@ extension KeyboardViewController {
       switch id {
       case Setting.fullWidth: s.fullWidth.toggle()
       case Setting.chinesePunctuation: s.chinesePunctuation.toggle()
+      case Setting.prediction: s.predictionEnabled.toggle()
       case Setting.autoEnglish: s.autoEnglish.toggle()
       case Setting.english: s.inputMode = s.inputMode == 1 ? 0 : 1
       case Setting.firstScheme..<(Setting.firstScheme + Int32(Self.schemeNames.count)):
@@ -118,6 +122,7 @@ extension KeyboardViewController {
       _ = Self.engine.applySettings(s)
       let applied = Self.engine.settings() ?? s
       DispatchQueue.main.async {
+        self.rememberPredictionSetting(applied.predictionEnabled)
         Self.savedSettings = applied
         if applied.inputMode != mode {
           Self.rememberedMode = Int(applied.inputMode)

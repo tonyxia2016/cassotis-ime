@@ -136,6 +136,8 @@ final class HostViewController: UIViewController, UITextViewDelegate {
   private var command: String?
   private var field = "uikit"
   private var saved = 0
+  private var predictionProbe: String?
+  private var probeStarted = false
 
   override func viewWillAppear(_ animated: Bool) {
     super.viewWillAppear(animated)
@@ -195,6 +197,8 @@ final class HostViewController: UIViewController, UITextViewDelegate {
     let arguments = ProcessInfo.processInfo.arguments
     if let index = arguments.firstIndex(of: "--command"), index + 1 < arguments.count {
       command = arguments[index + 1]
+      predictionProbe = command?.split(separator: " ").first(where: { $0.hasPrefix("hostedit=") })
+        .map { String($0.dropFirst("hostedit=".count)) }
     }
     if let index = arguments.firstIndex(of: "--field"), index + 1 < arguments.count {
       field = arguments[index + 1]
@@ -381,7 +385,57 @@ final class HostViewController: UIViewController, UITextViewDelegate {
     }
   }
 
+  // A mode=type fixture in this two-field test host. The keyboard types nuli,
+  // commits, then taps the old slot after 600 ms. Read the actual UITextViews
+  // after that tap and before the extension emits its ordinary report.
+  private func probePredictionEdit(_ field: UITextView, edit: String) {
+    guard !probeStarted, field === activeField, field.text == "努力" else { return }
+    probeStarted = true
+    let other = field === textView ? swiftUIView : textView
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+      switch edit {
+      case "focus":
+        other.contextIdentifier = self.activeField.contextIdentifier
+        other.text = "努力"
+        other.becomeFirstResponder()
+      case "selection": field.selectedRange = NSRange(location: 0, length: 1)
+      case "replace": field.text = "改动"
+      case "notified":
+        field.inputDelegate?.textWillChange(field)
+        field.text = "改动"
+        field.inputDelegate?.textDidChange(field)
+      case "paste": field.paste(itemProviders: [NSItemProvider(object: "粘贴" as NSString)])
+      case "range":
+        if let range = field.textRange(from: field.beginningOfDocument, to: field.endOfDocument) {
+          field.replace(range, withText: "粘贴")
+        }
+      case "undo": field.undoManager?.undo()
+      case "redo":
+        field.undoManager?.undo()
+        field.undoManager?.redo()
+      default: return
+      }
+      // UIKit's item-provider paste delivers the text asynchronously. Sample
+      // after that edit, still before the scripted candidate tap at 600 ms.
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+        let before = [field.text ?? "", other.text ?? ""]
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) {
+          let after = [field.text ?? "", other.text ?? ""]
+          let report: [String: Any] = ["host_edit": edit, "before_tap": before, "after_tap": after,
+            "other_focused": other.isFirstResponder, "selection_length": field.selectedRange.length,
+            "unexpected_writes": before == after ? 0 : 1]
+          if let data = try? JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]),
+            let json = String(data: data, encoding: .utf8) { self.save(json) }
+        }
+      }
+    }
+  }
+
   func textViewDidChange(_ textView: UITextView) {
+    if let predictionProbe {
+      probePredictionEdit(textView, edit: predictionProbe)
+      return
+    }
     guard let end = textView.text.range(of: reportEnd),
       let begin = textView.text.range(of: reportBegin, options: .backwards)
     else { return }

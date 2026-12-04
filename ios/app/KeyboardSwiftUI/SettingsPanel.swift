@@ -95,6 +95,7 @@ final class SettingsPanel: UIView {
       rows.append(noteRow(cloudStatus, error: false))
       rows.append(switchRow("全角", settings.fullWidth, id: 2))
       rows.append(switchRow("中文标点", settings.chinesePunctuation, id: 3))
+      rows.append(switchRow("中文持续联想", settings.predictionEnabled, id: KeyboardViewController.Setting.prediction))
       rows.append(switchRow("大写字母开始英文", settings.autoEnglish, id: 4))
       rows.append(switchRow("英文输入", settings.inputMode == 1, id: 5))
       let scheme = Int(settings.scheme)

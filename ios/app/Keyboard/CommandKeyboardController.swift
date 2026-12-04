@@ -15,9 +15,11 @@ import UIKit
 /// replaces it.
 final class EngineThread {
   private let condition = NSCondition()
-  private var jobs: [() -> Void] = []
-  private var idle: (() -> Void)?
-  private var later: [() -> Void] = []
+  // Store work items rather than converting escaping closures on each dequeue.
+  // The latter retained a Swift closure context per key in release builds.
+  private var jobs: [DispatchWorkItem] = []
+  private var idle: DispatchWorkItem?
+  private var later: [DispatchWorkItem] = []
   private var idleRunning = false
   private var idleInterrupted = false
   private var thread: Thread?
@@ -37,7 +39,7 @@ final class EngineThread {
   /// it commits is what the model ranked.
   func run(interruptsPoll: Bool = false, _ job: @escaping () -> Void) {
     condition.lock()
-    jobs.append(job)
+    jobs.append(DispatchWorkItem(block: job))
     let interrupt = interruptsPoll && idleRunning && !idleInterrupted
     if interrupt { idleInterrupted = true }
     condition.signal()
@@ -47,7 +49,7 @@ final class EngineThread {
 
   func runWhenIdle(_ job: @escaping () -> Void) {
     condition.lock()
-    idle = job
+    idle = DispatchWorkItem(block: job)
     condition.signal()
     condition.unlock()
   }
@@ -56,7 +58,7 @@ final class EngineThread {
   /// scrolls, so that neither keys nor the model's ranking wait for it.
   func runAfterIdle(_ job: @escaping () -> Void) {
     condition.lock()
-    later.append(job)
+    later.append(DispatchWorkItem(block: job))
     condition.signal()
     condition.unlock()
   }
@@ -79,7 +81,7 @@ final class EngineThread {
     while true {
       condition.lock()
       while jobs.isEmpty && idle == nil && later.isEmpty { condition.wait() }
-      let job: () -> Void
+      let job: DispatchWorkItem
       var isIdle = false
       if !jobs.isEmpty {
         job = jobs.removeFirst()
@@ -93,7 +95,7 @@ final class EngineThread {
         job = later.removeFirst()
       }
       condition.unlock()
-      autoreleasepool(invoking: job)
+      autoreleasepool { job.perform() }
       if isIdle {
         condition.lock()
         idleRunning = false
@@ -124,7 +126,198 @@ class CommandKeyboardController: UIInputViewController {
   private var lastResult = CassotisKeyResult()
   /// The list on screen: the result's candidates, then what scrolling read.
   private(set) var shownCandidates: [String] = []
-  private var candidateGeneration = 0
+  private(set) var candidateGeneration = 0
+  private var predictionEpoch: UInt64 = 1
+  private var inputSequence: UInt64 = 1
+  private var predictionToken: UInt64 = 0
+  private var pendingChoice: UInt64 = 0
+  private var afterChoice: [() -> Void] = []
+  private var knownDocument: String?
+  private var knownBody: String?
+  private var predictionMutating = false
+  private var predictionEnabled = UserDefaults.standard.bool(forKey: "cassotis.prediction.enabled")
+  var showingPrediction: Bool { lastResult.predictionMode == 2 }
+
+  func rememberPredictionSetting(_ on: Bool) {
+    predictionEnabled = on
+    UserDefaults.standard.set(on, forKey: "cassotis.prediction.enabled")
+    if !on { abandonPrediction() }
+  }
+
+  // Read the nullable Objective-C result without bridging a disappearing field to UUID.
+  func predictionDocumentID() -> String? {
+    let selector = NSSelectorFromString("documentIdentifier")
+    guard let proxy = textDocumentProxy as? NSObject, proxy.responds(to: selector),
+      let id = proxy.perform(selector)?.takeUnretainedValue() as? NSUUID else { return nil }
+    return id.uuidString
+  }
+
+  private func positionMatches(_ body: String) -> Bool {
+    guard body.utf16.count <= 64, let id = knownDocument, id == predictionDocumentID(),
+      (textDocumentProxy.selectedText ?? "").isEmpty else { return false }
+    if body.isEmpty { return !textDocumentProxy.hasText }
+    // A proven-empty field followed only by our own writes has a known right boundary.
+    return textDocumentProxy.documentContextBeforeInput == body
+      && (textDocumentProxy.documentContextAfterInput ?? "").isEmpty
+  }
+
+  private func cancelToken(_ token: UInt64) {
+    guard token != 0, Self.engineState == 2 else { return }
+    let epoch = predictionEpoch, sequence = inputSequence
+    Self.thread.run { Self.engine.cancelPrediction(token, epoch: epoch, sequence: sequence) }
+  }
+
+  private func hidePrediction() {
+    cancelToken(predictionToken)
+    predictionToken = 0
+    if showingPrediction {
+      lastResult = CassotisKeyResult()
+      candidateGeneration &+= 1
+      shownCandidates = []
+      showCandidates([], preedit: "", selected: -1, more: false)
+    }
+  }
+
+  func abandonPrediction() {
+    hidePrediction()
+    predictionEpoch &+= 1
+    knownDocument = nil
+    knownBody = nil
+    finishChoice()
+  }
+
+  private func finishChoice() {
+    pendingChoice = 0
+    let events = afterChoice
+    afterChoice.removeAll()
+    for event in events { event() }
+  }
+
+  private func deferForChoice(_ event: @escaping () -> Void) -> Bool {
+    guard pendingChoice != 0 else { return false }
+    let id = predictionDocumentID()
+    afterChoice.append { [weak self] in
+      guard let self, let id, id == self.predictionDocumentID(), self.viewIfLoaded?.window != nil else { return }
+      event()
+    }
+    return true
+  }
+
+  @discardableResult
+  private func beginPredictionInput() -> UInt64 {
+    inputSequence &+= 1
+    hidePrediction()
+    if predictionEnabled && preedit.isEmpty {
+      if let body = knownBody, !positionMatches(body) { knownBody = nil }
+      if knownBody == nil && !textDocumentProxy.hasText, let id = predictionDocumentID() {
+        knownDocument = id
+        knownBody = ""
+      }
+    }
+    return inputSequence
+  }
+
+  private func checkPredictionPosition() {
+    guard !predictionMutating, predictionToken != 0 || pendingChoice != 0 else { return }
+    if let body = knownBody, positionMatches(body) { return }
+    abandonPrediction()
+  }
+
+  override func textWillChange(_ textInput: UITextInput?) {
+    super.textWillChange(textInput)
+    // At "will change" the proxy can still report the old, perfectly matching
+    // text. A published list must be invalidated before an external edit.
+    if !predictionMutating && (showingPrediction || pendingChoice != 0) { abandonPrediction() }
+  }
+
+  override func selectionWillChange(_ textInput: UITextInput?) {
+    super.selectionWillChange(textInput)
+    if !predictionMutating && (showingPrediction || pendingChoice != 0) { abandonPrediction() }
+  }
+
+  override func textDidChange(_ textInput: UITextInput?) {
+    super.textDidChange(textInput)
+    if !predictionMutating && showingPrediction { abandonPrediction() }
+    else { checkPredictionPosition() }
+  }
+
+  override func selectionDidChange(_ textInput: UITextInput?) {
+    super.selectionDidChange(textInput)
+    if !predictionMutating && showingPrediction { abandonPrediction() }
+    else { checkPredictionPosition() }
+  }
+
+  private func observe(_ result: CassotisKeyResult, sequence: UInt64, retry: Bool = true) {
+    guard predictionEnabled, sequence == inputSequence, predictionToken == result.predictionToken,
+      let body = knownBody else { return }
+    guard positionMatches(body) else {
+      if retry {
+        DispatchQueue.main.async { self.observe(result, sequence: sequence, retry: false) }
+      } else { abandonPrediction() }
+      return
+    }
+    let epoch = predictionEpoch, token = predictionToken
+    let observedAt = measuring ? ProcessInfo.processInfo.systemUptime : 0
+    Self.thread.run {
+      let list = Self.engine.observePrediction(token, epoch: epoch, sequence: sequence, leftText: body)
+      DispatchQueue.main.async {
+        guard self.predictionEpoch == epoch, self.predictionToken == token, self.inputSequence == sequence,
+          self.positionMatches(body) else { return }
+        guard list.predictionMode == 2 else { self.hidePrediction(); return }
+        self.apply(list)
+        if self.measuring {
+          let now = ProcessInfo.processInfo.systemUptime
+          self.predictionObserveTimes.append((now - observedAt) * 1000)
+          if let tap = self.predictionTapTime { self.predictionDrawTimes.append((now - tap) * 1000) }
+          self.predictionTapTime = nil
+        }
+      }
+    }
+  }
+
+  private func choosePrediction(_ index: Int) {
+    guard pendingChoice == 0, showingPrediction, shownCandidates.indices.contains(index),
+      let body = knownBody, positionMatches(body) else { abandonPrediction(); return }
+    let item = shownCandidates[index], token = lastResult.predictionToken, revision = lastResult.revision
+    let epoch = predictionEpoch
+    inputSequence &+= 1
+    let sequence = inputSequence
+    if measuring { predictionTapTime = ProcessInfo.processInfo.systemUptime }
+    let deadline = DispatchTime.now() + .milliseconds(100)
+    pendingChoice = token
+    // Consume the displayed list before dispatch. Repeated taps cannot select another item.
+    predictionToken = 0
+    hidePrediction()
+    DispatchQueue.main.asyncAfter(deadline: deadline) {
+      if self.pendingChoice == token { self.cancelToken(token); self.finishChoice() }
+    }
+    Self.thread.run {
+      let choice = Self.engine.choosePrediction(token, epoch: epoch, sequence: sequence,
+        revision: revision, slot: Int32(index), expected: item)
+      DispatchQueue.main.async {
+        guard self.pendingChoice == token, self.predictionEpoch == epoch else {
+          self.cancelToken(choice.predictionToken)
+          return
+        }
+        guard DispatchTime.now() < deadline, choice.predictionMode == 3, choice.commit == item,
+          self.positionMatches(body) else {
+          self.cancelToken(choice.predictionToken)
+          self.finishChoice()
+          return
+        }
+        self.predictionMutating = true
+        self.knownBody = body + item
+        self.textDocumentProxy.insertText(item)
+        self.predictionMutating = false
+        self.documentDidChange()
+        self.predictionToken = choice.predictionToken
+        self.observe(choice, sequence: sequence)
+        // Read back at most once more before later keys acquire their left context.
+        if self.knownBody.map(self.positionMatches) == true { self.finishChoice() }
+        else { DispatchQueue.main.async { if self.pendingChoice == token { self.finishChoice() } } }
+      }
+    }
+  }
 
   /// Where dict_sc.db, schema.sql and corpus.tsv live for this extension.
   var resourceDirectory: String { Bundle.main.resourcePath ?? "" }
@@ -176,11 +369,14 @@ class CommandKeyboardController: UIInputViewController {
     Self.mark("viewDidAppear")
     pollTimer?.invalidate()
     pollTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+      self?.checkPredictionPosition()
       self?.pollCommand()
     }
   }
 
   override func viewWillDisappear(_ animated: Bool) {
+    afterChoice.removeAll()
+    abandonPrediction()
     super.viewWillDisappear(animated)
     pollTimer?.invalidate()
     pollTimer = nil
@@ -226,6 +422,9 @@ class CommandKeyboardController: UIInputViewController {
         return
       }
       Self.engineState = 2
+      if let settings = Self.engine.settings() {
+        DispatchQueue.main.async { self.rememberPredictionSetting(settings.predictionEnabled) }
+      }
       if learning { DispatchQueue.main.async { self.learningDictionaryOpened() } }
       if mode != 0 { Self.engine.setInputMode(Int32(mode)) }
       Self.mark("engineOpen")
@@ -260,6 +459,8 @@ class CommandKeyboardController: UIInputViewController {
   }
 
   func pressText(_ text: String) {
+    if deferForChoice({ self.pressText(text) }) { return }
+    let sequence = beginPredictionInput()
     // A pinyin letter edits the composition; punctuation commits.
     let edits = text.count == 1 && text.unicodeScalars.allSatisfy {
       ("a"..."z").contains($0) || $0 == "'"
@@ -284,7 +485,7 @@ class CommandKeyboardController: UIInputViewController {
         result = committed
       }
       DispatchQueue.main.async {
-        self.apply(result)
+        self.apply(result, sequence: sequence)
         if passThrough {
           self.textDocumentProxy.insertText(text)
           self.documentDidChange()
@@ -309,6 +510,9 @@ class CommandKeyboardController: UIInputViewController {
   /// otherwise: what to do on the main thread when the engine passes the key on and
   /// there is no fallback text (backspace deletes from the field).
   func pressSpecial(_ code: UInt16, fallback: String?, otherwise: (() -> Void)? = nil) {
+    if deferForChoice({ self.pressSpecial(code, fallback: fallback, otherwise: otherwise) }) { return }
+    let sequence = beginPredictionInput()
+    if measuring && code == 5 { predictionTapTime = ProcessInfo.processInfo.systemUptime }
     let context = contextForKey()
     withEngine(interruptsPoll: code == 1) {  // 1: backspace
       Self.syncContext(context)
@@ -316,7 +520,7 @@ class CommandKeyboardController: UIInputViewController {
       // Space or return with nothing composed: the engine leaves it to the field.
       let passThrough = !result.handled && result.commit.isEmpty && result.preedit.isEmpty
       DispatchQueue.main.async {
-        self.apply(result)
+        self.apply(result, sequence: sequence)
         if passThrough {
           if let fallback {
             self.textDocumentProxy.insertText(fallback)
@@ -333,6 +537,7 @@ class CommandKeyboardController: UIInputViewController {
   /// A cursor key (special 7–12): it moves within the composition while there is
   /// one and the engine takes it; otherwise it moves the caret in the document.
   func pressCursorKey(_ code: String) {
+    abandonPrediction()
     let specials: [String: UInt16] = [
       "ArrowLeft": 7, "ArrowRight": 8, "ArrowUp": 9, "ArrowDown": 10, "Home": 11, "End": 12,
     ]
@@ -351,6 +556,7 @@ class CommandKeyboardController: UIInputViewController {
   /// Forgets the composition without touching the document, which may no longer be
   /// the one it was typed in (another field has focus).
   func forgetComposition() {
+    abandonPrediction()
     if !preedit.isEmpty {
       preedit = ""
       lastResult = CassotisKeyResult()
@@ -384,6 +590,8 @@ class CommandKeyboardController: UIInputViewController {
   /// Commits what is composed with its first candidates, as macOS does when focus
   /// moves: before a symbol from the panel, a switch of mode, and the like.
   func commitComposition() {
+    if deferForChoice({ self.commitComposition() }) { return }
+    abandonPrediction()
     guard Self.engineState != 0 else { return }
     withEngine {
       guard let result = Self.engine.commitComposition() else { return }
@@ -394,6 +602,8 @@ class CommandKeyboardController: UIInputViewController {
   /// Text from outside the engine (a symbol, a forwarded key), after every key and
   /// commit already queued, so it lands in the order it was typed.
   func insertAfterKeys(_ text: String) {
+    if deferForChoice({ self.insertAfterKeys(text) }) { return }
+    abandonPrediction()
     guard Self.engineState != 0 else {
       textDocumentProxy.insertText(text)
       documentDidChange()
@@ -420,6 +630,7 @@ class CommandKeyboardController: UIInputViewController {
   func showInputMode(_ mode: Int) {}
 
   func setInputMode(_ mode: Int) {
+    abandonPrediction()
     Self.rememberedMode = mode
     showInputMode(mode)
     guard Self.engineState != 0 else { return }  // applied when the engine opens
@@ -449,7 +660,7 @@ class CommandKeyboardController: UIInputViewController {
           if self.lastResult.pending { self.pollAgain(attempt) }  // nothing new yet
           return
         }
-        guard result.query == self.lastResult.query else {
+        guard !self.showingPrediction, self.pendingChoice == 0, result.query == self.lastResult.query else {
           self.pollsDropped += 1
           return
         }
@@ -518,6 +729,9 @@ class CommandKeyboardController: UIInputViewController {
   /// mode=type's measurements: release-to-drawn times of letters, and polls.
   private var measuring = false
   private var releaseTimes: [Double] = []
+  private var predictionTapTime: TimeInterval?
+  private var predictionDrawTimes: [Double] = []
+  private var predictionObserveTimes: [Double] = []
   private var pollsApplied = 0
   private var pollsDropped = 0
 
@@ -529,6 +743,10 @@ class CommandKeyboardController: UIInputViewController {
   /// Chinese mode starts early: backspace undoes it exactly. Punctuation, space and
   /// the like can commit, so they wait for the finger to lift.
   func keyDown(_ text: String, forward: Bool) {
+    // With a selection in flight, defer the complete key to its release. A cancelled
+    // touch has no corresponding speculative edit to undo.
+    if pendingChoice != 0 { return }
+    beginPredictionInput()
     guard Self.speculates, !forward, Self.engineState == 2, Self.rememberedMode == 0,
       Self.isPinyinLetter(text)
     else { return }
@@ -592,9 +810,12 @@ class CommandKeyboardController: UIInputViewController {
 
   /// index counts the whole list on screen, scrolled pages included.
   func pickCandidate(_ index: Int) {
+    if showingPrediction { choosePrediction(index); return }
+    guard pendingChoice == 0, !shownCandidates.isEmpty else { return }
+    let sequence = beginPredictionInput()
     withEngine {
       guard let result = Self.engine.selectCandidate(Int32(index)) else { return }
-      DispatchQueue.main.async { self.apply(result) }
+      DispatchQueue.main.async { self.apply(result, sequence: sequence) }
       if result.pending { self.pollWhenIdle() }
     }
   }
@@ -602,6 +823,7 @@ class CommandKeyboardController: UIInputViewController {
   /// The list on screen scrolled near its end: candidates from start on. Read when
   /// the engine thread has nothing else to do; dropped if the list changed.
   func loadCandidates(_ start: Int, _ count: Int) {
+    guard !showingPrediction else { return }
     guard Self.engineState == 2 else { return }
     let generation = candidateGeneration
     Self.thread.runAfterIdle { [weak self] in
@@ -618,20 +840,23 @@ class CommandKeyboardController: UIInputViewController {
   }
 
   func resetComposition() {
+    abandonPrediction()
     withEngine {
       Self.engine.resetComposition()
       DispatchQueue.main.async { self.apply(CassotisKeyResult()) }
     }
   }
 
-  func apply(_ result: CassotisKeyResult) {
+  func apply(_ result: CassotisKeyResult, sequence: UInt64? = nil) {
     // A poll that brings only the Tab completion leaves the list as it is drawn,
     // scrolled pages and all.
     let sameList = result.commit.isEmpty && result.preedit == preedit
-      && result.candidates == lastResult.candidates && result.page == lastResult.page
+      && result.predictionMode == lastResult.predictionMode && result.predictionToken == lastResult.predictionToken
+      && result.revision == lastResult.revision && result.candidates == lastResult.candidates && result.page == lastResult.page
       && result.pages == lastResult.pages && result.selected == lastResult.selected
     lastResult = result
     if !result.commit.isEmpty {
+      predictionMutating = true
       textDocumentProxy.setMarkedText("", selectedRange: NSRange(location: 0, length: 0))
       textDocumentProxy.unmarkText()
       textDocumentProxy.insertText(result.commit)
@@ -650,7 +875,19 @@ class CommandKeyboardController: UIInputViewController {
         more: result.pages > result.page + 1)
     }
     showCompletion(shownCompletion, predicted: result.completionPredicted)
-    if !result.commit.isEmpty { documentDidChange() }
+    if !result.commit.isEmpty {
+      predictionMutating = false
+      documentDidChange()
+      if predictionEnabled, result.predictionMode == 1, let sequence, sequence == inputSequence,
+        let body = knownBody, knownDocument == predictionDocumentID(), (body + result.commit).utf16.count <= 64 {
+        knownBody = body + result.commit
+        predictionToken = result.predictionToken
+        observe(result, sequence: sequence)
+      } else {
+        cancelToken(result.predictionToken)
+        knownBody = nil
+      }
+    }
   }
 
   /// The completion on screen: only while something is composed, as macOS hides its
@@ -840,6 +1077,18 @@ class CommandKeyboardController: UIInputViewController {
     let label = options["label"] ?? "type"
     let pace = Double(options["pace"].flatMap(Int.init) ?? 300) / 1000
     let savedMode = Self.rememberedMode
+    var previousPredictionSettings: CassotisSettings?
+    let clock = ProcessInfo.processInfo
+    let started = clock.systemUptime
+    let cycles = max(1, min(10000, Int(options["cycles"] ?? "") ?? 1))
+    let testField = textDocumentProxy.hasText ? nil : predictionDocumentID()
+    let minDuration = max(0, min(3600, Double(options["soak"] ?? "") ?? 0))
+    var completed = 0, mismatches = 0
+    var footprintSamples: [Double] = []
+    var lastSample = started - 60
+    predictionTapTime = nil
+    predictionDrawTimes = []
+    predictionObserveTimes = []
     // taps=1: each letter is a touch held for hold ms, as the panel sends it (down
     // computes early, up draws); spec=0 turns compute-on-key-down off to compare.
     let taps = options["taps"] == "1"
@@ -870,7 +1119,28 @@ class CommandKeyboardController: UIInputViewController {
     }
     func step(_ position: Int) {
       guard position < tokens.count else {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { finish() }
+        completed += 1
+        if let expected = options["expect"], !expected.isEmpty {
+          let matches = textDocumentProxy.documentContextBeforeInput == expected
+            && (textDocumentProxy.documentContextAfterInput ?? "").isEmpty && preedit.isEmpty
+          if !matches { mismatches += 1 }
+          if clock.systemUptime - lastSample >= 60 {
+            footprintSamples.append(Double(EngineBridge.footprint()) / 1_048_576)
+            lastSample = clock.systemUptime
+          }
+          if matches && (completed < cycles || clock.systemUptime - started < minDuration) {
+            // The benchmark owns exactly these characters in its empty test field.
+            guard let testField, testField == predictionDocumentID(),
+              (textDocumentProxy.selectedText ?? "").isEmpty else { finish(); return }
+            abandonPrediction()
+            for _ in expected { textDocumentProxy.deleteBackward() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + max(0.03, pace)) {
+              if self.textDocumentProxy.hasText { mismatches += 1; finish() } else { step(0) }
+            }
+            return
+          }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { finish() }
         return
       }
       let token = tokens[position]
@@ -905,6 +1175,16 @@ class CommandKeyboardController: UIInputViewController {
       case "<": pressDelete()
       case "~": pressSpecial(3, fallback: "\n")
       case "+": loadCandidates(shownCandidates.count, 9)  // the list scrolled to its end
+      case "{latepick}":
+        Self.thread.run { Thread.sleep(forTimeInterval: 0.18) }
+        pickCandidate(0)
+        keyDown("m", forward: false)
+        letterReleased("m")
+      case "{picktype}":
+        pickCandidate(0)
+        keyDown("m", forward: false)
+        letterReleased("m")
+      case "{doublepick}": pickCandidate(0); pickCandidate(0)
       case "{tab}": acceptCompletion()  // a tap on the completion row
       case "{en}": setInputMode(1)
       case "{zh}": setInputMode(0)
@@ -928,6 +1208,9 @@ class CommandKeyboardController: UIInputViewController {
       let result = lastResult
       var report: [String: Any] = [
         "label": label, "keys": tokens.count,
+        "cycles": completed, "mismatches": mismatches, "elapsed_s": clock.systemUptime - started,
+        "footprint_samples_mb": footprintSamples,
+        "prediction_mode": result.predictionMode, "candidate_revision": result.revision, "input_sequence": inputSequence,
         "document": (textDocumentProxy.documentContextBeforeInput ?? "")
           + (textDocumentProxy.documentContextAfterInput ?? ""),
         "preedit": preedit, "candidates": shownCandidates, "selected": result.selected,
@@ -940,6 +1223,12 @@ class CommandKeyboardController: UIInputViewController {
       if debug {
         report["debug_context"] = result.debugContext
         report["debug_context_reported"] = result.debugContextReported
+      }
+      for (name, samples) in [("observation_to_draw_ms", predictionObserveTimes), ("selection_to_draw_ms", predictionDrawTimes)] {
+        let values = samples.sorted()
+        if !values.isEmpty {
+          report[name] = ["n": values.count, "cold": samples[0], "p95": values[(values.count - 1) * 95 / 100]]
+        }
       }
       let times = releaseTimes.sorted()
       if !times.isEmpty {
@@ -968,6 +1257,10 @@ class CommandKeyboardController: UIInputViewController {
             "scheme": s.scheme, "fuzzy_rules": s.fuzzyRules,
           ]
         }
+        if let previousPredictionSettings {
+          _ = Self.engine.applySettings(previousPredictionSettings)
+          DispatchQueue.main.async { self.rememberPredictionSetting(previousPredictionSettings.predictionEnabled) }
+        }
         DispatchQueue.main.async {
           let data = (try? JSONSerialization.data(withJSONObject: report, options: [.sortedKeys])) ?? Data()
           self.report(self.envelope(String(data: data, encoding: .utf8) ?? "{}"))
@@ -975,8 +1268,18 @@ class CommandKeyboardController: UIInputViewController {
         }
       }
     }
-    if let prefix = options["prefix"] { textDocumentProxy.insertText(prefix) }
+    if let prefix = options["prefix"] {
+      let repeats = min(128, max(1, Int(options["repeatprefix"] ?? "") ?? 1))
+      textDocumentProxy.insertText(String(repeating: prefix, count: repeats))
+    }
     withEngine(options: options, learning: options["learning"] != "0") {
+      if let override = options["prediction"], let settings = Self.engine.settings() {
+        previousPredictionSettings = Self.engine.settings()
+        settings.predictionEnabled = override == "1"
+        if let scheme = Int32(options["scheme"] ?? ""), (0...6).contains(scheme) { settings.scheme = scheme }
+        _ = Self.engine.applySettings(settings)
+        DispatchQueue.main.async { self.rememberPredictionSetting(settings.predictionEnabled) }
+      }
       if debug { Self.engine.setDebugMode(true) }
       if options["lm"] != "0" { _ = Self.engine.wait(forModel: 180_000) }
       DispatchQueue.main.async { step(0) }

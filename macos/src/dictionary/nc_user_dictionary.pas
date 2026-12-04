@@ -421,7 +421,7 @@ const
         '''setting.full_width_mode'', ' +
         '''setting.punctuation_full_width'', ' +
         '''setting.decimal_period_after_digit'', ' +
-        '''setting.punctuation_ascii_symbols'', ''setting.auto_english'', ' +
+        '''setting.punctuation_ascii_symbols'', ''setting.auto_english'', ''setting.prediction_enabled'', ' +
         '''setting.custom_phrases'', ' +
         '''setting.fuzzy_pinyin_enabled'', ' +
         '''setting.fuzzy_pinyin_rules'', ' +
@@ -510,6 +510,11 @@ begin
                 state.full_width_mode := setting_value <> 0
             else if key_name = 'setting.punctuation_full_width' then
                 state.punctuation_full_width := setting_value <> 0
+            else if key_name = 'setting.prediction_enabled' then
+            begin
+                state.prediction_enabled := setting_value <> 0;
+                state.prediction_preference_set := True;
+            end
             else if key_name = 'setting.auto_english' then
                 state.auto_english := setting_value <> 0
             else if key_name = 'setting.decimal_period_after_digit' then
@@ -623,6 +628,9 @@ begin
             nc_normalize_punctuation_ascii_symbols(state.punctuation_ascii_symbols)) and
         ((not save_phrases) or ExecutePairStatement(c_upsert_setting, 'setting.custom_phrases',
             nc_custom_phrases_to_json(state.custom_phrases))) and
+        ((not state.prediction_preference_set) or
+            ExecutePairStatement(c_upsert_setting, 'setting.prediction_enabled',
+                UTF8Decode(IntToStr(Ord(state.prediction_enabled))))) and
         ExecutePairStatement(c_upsert_setting, 'setting.auto_english',
             UTF8Decode(IntToStr(Ord(state.auto_english)))) and
         ExecutePairStatement(c_upsert_setting,

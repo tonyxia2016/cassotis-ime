@@ -99,6 +99,9 @@ type
         function SetSurrounding(const context_id: QWord; const text: string;
             const cursor_offset: Integer; const generation_id: QWord; const reported: Boolean = True): Boolean;
             override;
+        procedure EnablePrediction(const context_id: QWord); override;
+        function PredictionAction(const context_id, generation_id: QWord;
+            operation: TncPredictionOperation; const action: TncPredictionAction): TncEngineResult; override;
         function GetState(out state: TncEngineState): Boolean; override;
         function SetState(const state: TncEngineState): Boolean; override;
         function ClearUserDictionary: Boolean; override;
@@ -373,6 +376,8 @@ begin
         new_state.punctuation_full_width) or
         (old_state.decimal_period_after_digit <> new_state.decimal_period_after_digit) or
         (old_state.punctuation_ascii_symbols <> new_state.punctuation_ascii_symbols) or
+        (old_state.prediction_enabled <> new_state.prediction_enabled) or
+        (old_state.prediction_preference_set <> new_state.prediction_preference_set) or
         (old_state.auto_english <> new_state.auto_english) or
         not nc_custom_phrases_equal(old_state.custom_phrases, new_state.custom_phrases) or
         (old_state.candidate_page_size <>
@@ -440,6 +445,7 @@ begin
     next_state.shortcuts := engine_config.shortcuts;
     if PersistentStateChanged(FState, next_state) then
         SavePersistentState(next_state);
+    if FState.input_mode <> next_state.input_mode then FContexts.ClearPredictions;
     FState := next_state;
     FConfig := engine_config;
 end;
@@ -868,9 +874,60 @@ begin
     Result := PrepareContext(context_id, generation_id, context) = 0;
     if not Result then
         Exit;
+    if (context.SurroundingText <> text) or (context.CursorOffset <> cursor_offset) or
+        (context.SurroundingReported <> reported) then context.Prediction.Clear;
     context.SetSurrounding(text, cursor_offset, reported);
     if FLoadedContextId = context_id then
         SetEngineLeftContext(context);
+end;
+
+procedure TncEngineService.EnablePrediction(const context_id: QWord);
+var context: TncEngineContext;
+begin
+    context := FContexts.Find(context_id);
+    if context <> nil then context.PredictionCapable := True;
+end;
+
+function TncEngineService.PredictionAction(const context_id, generation_id: QWord;
+    operation: TncPredictionOperation; const action: TncPredictionAction): TncEngineResult;
+var context: TncEngineContext; appended: Boolean;
+begin
+    nc_initialize_engine_result(Result);
+    context := FContexts.Find(context_id);
+    if (context = nil) or not context.Active or not context.PredictionCapable or
+        not FState.prediction_enabled or (FState.input_mode <> im_chinese) or
+        (context.Composition <> '') or not context.Prediction.Matches(action.token) or
+        (generation_id < context.Generation) then Exit;
+    case operation of
+        po_cancel: context.Prediction.Cancel(action);
+        po_choose:
+            begin
+                context.Prediction.Choose(action, Result);
+                if Result.handled then context.AdvanceGeneration(generation_id);
+            end;
+        po_observe:
+            begin
+                appended := context.Prediction.AwaitingAppend;
+                try
+                    context.Prediction.Observe(action, FEngine.PredictionDictionary, Result);
+                except
+                    on E: Exception do
+                    begin
+                        context.Prediction.Clear;
+                        nc_initialize_engine_result(Result);
+                    end;
+                end;
+                if Result.handled then
+                begin
+                    context.SetSurrounding(action.text, Length(action.text));
+                    if appended and (FLoadedContextId = context_id) then
+                    begin
+                        FEngine.prediction_appended;
+                        SetEngineLeftContext(context);
+                    end;
+                end;
+            end;
+    end;
 end;
 
 function TncEngineService.GetState(out state: TncEngineState): Boolean;
@@ -944,6 +1001,7 @@ begin
     FConfig := FEngine.Config;
     FState := state;
     FState.custom_phrases := Copy(state.custom_phrases);
+    if previous_state.prediction_enabled <> state.prediction_enabled then FContexts.ClearPredictions;
     if clear_compositions then
     begin
         FContexts.ClearCompositions;
@@ -1094,6 +1152,8 @@ begin
     end;
     if Result.error_code <> 0 then
         Exit;
+    if not key_event.is_release then context.Prediction.Clear;
+    FEngine.CollectPrediction := context.PredictionCapable and FState.prediction_enabled;
     if not KeyEventToVirtualKey(key_event, key_code, key_state) then
     begin
         if not key_event.is_release then
@@ -1231,6 +1291,10 @@ begin
         end;
         SyncStateFromEngine;
         PopulateResult(context, Result);
+        if FEngine.CollectPrediction and (Result.commit_text <> '') and
+            (Result.preedit_text = '') and (FEngine.PredictionPath <> '') and
+            not shortcut_matched and (FState.input_mode = im_chinese) then
+            context.Prediction.BeginCommit(Result.commit_text, FEngine.PredictionPath, Result);
         if FDeferringKey then
         begin
             // Queued by the poll that ranks this key with the model (ProcessKey).

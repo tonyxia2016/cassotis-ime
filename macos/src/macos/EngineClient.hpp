@@ -40,7 +40,10 @@ struct CandidatePage {
 struct PreeditWarning { uint32_t start = 0, length = 0; uint8_t kind = 0; };
 enum class CompletionSource : uint8_t { None, UserExact, BaseExact, Transition, LongTransition, LongNeural, DocumentCopy, ExactTailFallback, CustomPhrase };
 enum class LeftContextSource : uint8_t { None, Segment, Document, Session };
+enum class PredictionMode : uint8_t { None, Commit, List, Append };
 struct Result {
+    PredictionMode predictionMode = PredictionMode::None;
+    uint64_t predictionToken = 0;
     bool handled = false, pending = false;
     int32_t selected = -1, page = 0, pages = 0;
     std::string commit, preedit, query, completion;
@@ -70,7 +73,7 @@ struct State {
     uint8_t mode = 0, dictionary = 0, scheme = 0, flags = 34;
     uint32_t fuzzy = 0;
     std::string punctuationASCII = "-#*+_=`~[]<>|@";
-    bool autoEnglish = true;
+    bool autoEnglish = true, predictionEnabled = false, predictionCapable = false;
     bool includesCustomPhrases = true;
     std::vector<CustomPhrase> customPhrases;
     uint8_t pageKeys = 0, completionKey = 0, pageSize = 5;
@@ -86,6 +89,7 @@ State decodeState(const Bytes &data);
 // no reply from that engine generation can be applied to a later client.
 class EngineClient {
     int fd_ = -1;
+    bool predictionCapable_ = false;
     uint64_t request_ = 0, generation_ = 0;
     // A poll sent without waiting (sendPoll): its answer comes before any later one.
     uint64_t pollId_ = 0, pollGeneration_ = 0;
@@ -106,6 +110,10 @@ public:
     void surrounding(const std::string &text, int32_t cursor, bool reported = true);
     Result key(const Key &value);
     Result poll();
+    Result observePrediction(uint64_t token, uint64_t epoch, uint64_t sequence, const std::string &left);
+    Result choosePrediction(uint64_t token, uint64_t epoch, uint64_t sequence, uint64_t revision,
+        int32_t slot, const std::string &expected);
+    void cancelPrediction(uint64_t token, uint64_t epoch, uint64_t sequence);
     // Polling without holding up the caller. With deferred ranking the engine reruns
     // the candidates with the model when polled, which takes tens of milliseconds:
     // sendPoll writes the request, takePoll reads its answer once it is there

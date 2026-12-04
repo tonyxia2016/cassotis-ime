@@ -68,12 +68,14 @@ final class CompletionRowView: UIView {
 
 /// The strip above the keys: empty while nothing is typed, the candidates in one row
 /// that scrolls while something is, and a chevron that opens them as a grid.
-final class CandidateBarView: UIView, UIScrollViewDelegate {
+final class CandidateBarView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegate {
   weak var delegate: CandidateViewsDelegate?
   private let scroll = UIScrollView()
   private let chevron = UIButton(type: .system)
   private var items: [UILabel] = []
   private(set) var candidates: [String] = []
+  private var revision: UInt64 = 0, touchRevision: UInt64 = 0
+  var allowsExpansion = true
   private var selected = 0
   private var more = false
   private(set) var expanded = false
@@ -91,6 +93,7 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
     chevron.addTarget(self, action: #selector(toggle), for: .touchUpInside)
     addSubview(chevron)
     let tap = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
+    tap.delegate = self
     scroll.addGestureRecognizer(tap)
     update()
   }
@@ -100,6 +103,7 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
   private var dark: Bool { traitCollection.userInterfaceStyle == .dark }
 
   func set(_ candidates: [String], selected: Int, more: Bool) {
+    revision &+= 1
     self.candidates = candidates
     self.selected = selected
     self.more = more
@@ -115,7 +119,7 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
   }
 
   func setExpanded(_ on: Bool) {
-    expanded = on && !candidates.isEmpty
+    expanded = on && allowsExpansion && !candidates.isEmpty
     update()
   }
 
@@ -144,7 +148,7 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
       UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .medium)),
       for: .normal)
     chevron.tintColor = KeyboardTheme.label(dark)
-    chevron.isHidden = candidates.isEmpty
+    chevron.isHidden = candidates.isEmpty || !allowsExpansion
     scroll.isHidden = expanded
   }
 
@@ -173,7 +177,13 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
     }
   }
 
+  func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+    touchRevision = revision
+    return true
+  }
+
   @objc private func tapped(_ gesture: UITapGestureRecognizer) {
+    guard touchRevision == revision else { return }
     let point = gesture.location(in: scroll)
     // The nearest item: the gaps between candidates belong to one too.
     guard let index = items.indices.min(by: {

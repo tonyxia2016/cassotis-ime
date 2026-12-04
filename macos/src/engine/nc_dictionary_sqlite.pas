@@ -326,6 +326,8 @@ type
         procedure load_fuzzy_choice_bonuses(const pinyin: string);
         function get_fuzzy_choice_bonus(const pinyin: string;
             const text: string): Integer;
+        function read_base_successors(const anchor_path: string; const minimum_evidence,
+            minimum_sources: Integer; out results: TncLongOneKeyCompletionList): Boolean;
     public
         constructor create(const base_db_path: string; const user_db_path: string;
             const prune_user_entries_on_open: Boolean = True);
@@ -363,6 +365,8 @@ type
             out results: TncOneKeyCompletionList): Boolean; override;
         function lookup_one_key_completion_extras(const pinyin_prefix: string;
             out results: TncOneKeyCompletionList): Boolean; override;
+        function lookup_post_commit_candidates(const anchor_path: string;
+            out results: TncLongOneKeyCompletionList): Boolean; override;
         function lookup_long_one_key_completions(const anchor_path: string;
             out results: TncLongOneKeyCompletionList): Boolean; override;
         function lookup_long_one_key_completions_by_text(
@@ -5648,25 +5652,80 @@ begin
     Result := Length(results) > 0;
 end;
 
+function TncSqliteDictionary.read_base_successors(const anchor_path: string;
+    const minimum_evidence, minimum_sources: Integer;
+    out results: TncLongOneKeyCompletionList): Boolean;
+const
+    completion_sql =
+        'SELECT suffix_pinyin, suffix_text, suffix_path, evidence, source_count ' +
+        'FROM dict_base_long_completion WHERE anchor_path = ?1 AND evidence >= ?2 ' +
+        'AND source_count >= ?3 ORDER BY evidence DESC, source_count DESC, ' +
+        'length(suffix_text), suffix_text COLLATE BINARY, suffix_pinyin COLLATE BINARY LIMIT 8';
+var
+    item: TncLongOneKeyCompletion;
+    stmt: Psqlite3_stmt;
+    step_result: Integer;
+begin
+    results := nil;
+    Result := False;
+    if (anchor_path = '') or not ensure_open or not m_base_ready or
+        (m_base_connection = nil) then Exit;
+    stmt := nil;
+    try
+        if (not m_base_connection.prepare(completion_sql, stmt)) or
+            (not m_base_connection.BindText(stmt, 1, anchor_path)) or
+            (not m_base_connection.BindInt(stmt, 2, minimum_evidence)) or
+            (not m_base_connection.BindInt(stmt, 3, minimum_sources)) then
+        begin
+            Exit;
+        end;
+        step_result := m_base_connection.step(stmt);
+        while step_result = SQLITE_ROW do
+        begin
+            item := Default(TncLongOneKeyCompletion);
+            item.anchor_text := StringReplace(anchor_path, #3, '',
+                [rfReplaceAll]);
+            item.anchor_path := anchor_path;
+            item.suffix_pinyin := m_base_connection.ColumnText(stmt, 0);
+            item.suffix_text := Trim(m_base_connection.ColumnText(stmt, 1));
+            item.suffix_path := m_base_connection.ColumnText(stmt, 2);
+            item.evidence := m_base_connection.ColumnInt(stmt, 3);
+            item.source_count := m_base_connection.ColumnInt(stmt, 4);
+            if (item.suffix_pinyin <> '') and (item.suffix_text <> '') and
+                (item.suffix_path <> '') then
+            begin
+                SetLength(results, Length(results) + 1);
+                results[High(results)] := item;
+            end;
+            step_result := m_base_connection.step(stmt);
+        end;
+    finally
+        if stmt <> nil then
+        begin
+            m_base_connection.finalize(stmt);
+        end;
+    end;
+
+    Result := Length(results) > 0;
+end;
+
+function TncSqliteDictionary.lookup_post_commit_candidates(const anchor_path: string;
+    out results: TncLongOneKeyCompletionList): Boolean;
+begin
+    Result := read_base_successors(anchor_path, 560, 5, results);
+end;
+
 function TncSqliteDictionary.lookup_long_one_key_completions(
     const anchor_path: string;
     out results: TncLongOneKeyCompletionList): Boolean;
 const
     c_result_cache_limit = 2048;
-    c_query_limit = 8;
-    completion_sql =
-        'SELECT suffix_pinyin, suffix_text, suffix_path, evidence, ' +
-        'source_count FROM dict_base_long_completion ' +
-        'WHERE anchor_path = ?1 AND evidence > 0 ' +
-        'ORDER BY evidence DESC, source_count DESC, length(suffix_text), ' +
-        'suffix_text LIMIT ?2';
     feedback_sql =
         'SELECT suffix_text, accept_count, reject_count ' +
         'FROM dict_user_long_completion_feedback WHERE anchor_path = ?1';
 var
     anchor_key: string;
     cache_key: string;
-    item: TncLongOneKeyCompletion;
     stmt: Psqlite3_stmt;
     step_result: Integer;
     feedback_text: string;
@@ -5691,41 +5750,7 @@ begin
         Exit(Length(results) > 0);
     end;
 
-    stmt := nil;
-    try
-        if (not m_base_connection.prepare(completion_sql, stmt)) or
-            (not m_base_connection.BindText(stmt, 1, anchor_key)) or
-            (not m_base_connection.BindInt(stmt, 2, c_query_limit)) then
-        begin
-            Exit;
-        end;
-        step_result := m_base_connection.step(stmt);
-        while step_result = SQLITE_ROW do
-        begin
-            item := Default(TncLongOneKeyCompletion);
-            item.anchor_text := StringReplace(anchor_key, #3, '',
-                [rfReplaceAll]);
-            item.anchor_path := anchor_key;
-            item.suffix_pinyin := m_base_connection.ColumnText(stmt, 0);
-            item.suffix_text := Trim(m_base_connection.ColumnText(stmt, 1));
-            item.suffix_path := m_base_connection.ColumnText(stmt, 2);
-            item.evidence := m_base_connection.ColumnInt(stmt, 3);
-            item.source_count := m_base_connection.ColumnInt(stmt, 4);
-            if (item.suffix_pinyin <> '') and (item.suffix_text <> '') and
-                (item.suffix_path <> '') then
-            begin
-                SetLength(results, Length(results) + 1);
-                results[High(results)] := item;
-            end;
-            step_result := m_base_connection.step(stmt);
-        end;
-    finally
-        if stmt <> nil then
-        begin
-            m_base_connection.finalize(stmt);
-        end;
-    end;
-
+    read_base_successors(anchor_key, 1, 0, results);
     if (Length(results) > 0) and m_user_ready and
         (m_user_connection <> nil) then
     begin

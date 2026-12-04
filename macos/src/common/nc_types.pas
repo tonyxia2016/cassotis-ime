@@ -120,6 +120,7 @@ type
         decimal_period_after_digit: Boolean;
         punctuation_ascii_symbols: string;
         auto_english: Boolean;
+        prediction_enabled, prediction_preference_set: Boolean;
         custom_phrases: TncCustomPhraseList;
         candidate_page_size: Integer;
         candidate_expand_on_paging: Boolean;
@@ -369,7 +370,17 @@ type
     end;
     TncPreeditWarningSpans = TArray<TncPreeditWarningSpan>;
 
+    TncPredictionAction = record
+        token, epoch, sequence, revision: QWord;
+        slot: Integer;
+        text: string;
+    end;
+    TncPredictionOperation = (po_observe, po_choose, po_cancel);
+    TncPredictionMode = (pm_none, pm_commit, pm_list, pm_append);
+
     TncEngineResult = record
+        prediction_mode: TncPredictionMode;
+        prediction_token: QWord;
         handled: Boolean;
         async_pending: Boolean;
         commit_text: string;
@@ -484,6 +495,8 @@ end;
 
 procedure nc_initialize_engine_result(out value: TncEngineResult);
 begin
+    value.prediction_mode := pm_none;
+    value.prediction_token := 0;
     value.handled := False;
     value.async_pending := False;
     value.commit_text := '';
@@ -522,6 +535,9 @@ begin
     value.decimal_period_after_digit := True;
     value.punctuation_ascii_symbols := c_markdown_punctuation_ascii_symbols;
     value.auto_english := True;
+    {$ifdef CASSOTIS_PREDICTION_DEFAULT_ON}
+    value.prediction_enabled := True;
+    {$endif}
     value.candidate_page_size := c_default_candidate_page_size;
     value.candidate_page_key_scheme := cpks_minus_plus;
     value.one_key_completion_key := ock_tab;
@@ -602,6 +618,7 @@ begin
         (left_value.decimal_period_after_digit = right_value.decimal_period_after_digit) and
         (left_value.punctuation_ascii_symbols = right_value.punctuation_ascii_symbols) and
         (left_value.auto_english = right_value.auto_english) and
+        (left_value.prediction_enabled = right_value.prediction_enabled) and
         nc_custom_phrases_equal(left_value.custom_phrases, right_value.custom_phrases) and
         (left_value.punctuation_full_width =
         right_value.punctuation_full_width) and

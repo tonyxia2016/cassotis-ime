@@ -61,7 +61,7 @@ static bool sameCandidate(const Candidate &a,const Candidate &b) {
     return a.text==b.text && a.comment==b.comment && a.source==b.source && a.kind==b.kind && a.deletable==b.deletable;
 }
 Result decodeResult(const Bytes &data) {
-    Reader r(data); auto version=r.schema(); require(version>=1 && version<=7,"Unsupported result schema"); Result v;
+    Reader r(data); auto version=r.schema(); require(version>=1 && version<=8,"Unsupported result schema"); Result v;
     auto handled=r.u8(); require(handled<=1 && r.u16()==0,"Invalid result flags"); v.handled=handled;
     auto flags=r.u8(); require((flags&~1)==0,"Invalid result flags"); v.pending=flags&1;
     v.selected=int32_t(r.u32()); v.page=int32_t(r.u32()); v.pages=int32_t(r.u32()); auto error=r.u32();
@@ -132,6 +132,15 @@ Result decodeResult(const Bytes &data) {
         v.debugContextEnabled=enabled; v.debugContextReported=reported;
         v.debugContextSource=LeftContextSource(source);
     }
+    if(version==8) {
+        auto mode=r.u8();
+        v.predictionToken=r.u64();
+        require(mode>=1 && mode<=3 && v.predictionToken && v.preedit.empty(),"Invalid prediction result");
+        v.predictionMode=PredictionMode(mode);
+        if(v.predictionMode==PredictionMode::List)
+            require(count>0 && count<=5 && v.pages==1 && v.selected==-1 && v.commit.empty(),"Invalid prediction list");
+        else require(!v.commit.empty(),"Missing prediction commit");
+    }
     r.end(); require(v.selected>=-1 && v.selected<int32_t(count),"Invalid candidate selection");
     require(v.page>=0 && v.pages>=0 && (v.pages==0 || v.page<v.pages),"Invalid candidate page");
     if(error) throw std::runtime_error("Engine error: "+message);
@@ -145,12 +154,13 @@ std::string normalizePunctuationASCII(const std::string &value) {
     return result;
 }
 Bytes encodeState(const State &s) {
-    Writer w; w.schema(s.includesCustomPhrases?9:8); w.u8(s.mode); w.u8(s.dictionary); w.u8(s.scheme); w.u8(s.flags);
+    Writer w; w.schema(s.predictionCapable?10:(s.includesCustomPhrases?9:8)); w.u8(s.mode); w.u8(s.dictionary); w.u8(s.scheme); w.u8(s.flags);
     w.u32(s.fuzzy); w.u8(s.pageKeys); w.u8(s.completionKey); w.u8(s.pageSize); w.u8(0);
     for(auto &k:s.shortcuts) { w.u16(k.key); w.u8(k.modifiers); w.u8(0); }
     uint8_t disabled=0; for(int i=0;i<5;++i) if(s.shortcuts[i].disabled) disabled|=1<<i;
     w.u8(disabled); w.u8(0); w.u16(0);
     w.u8(s.autoEnglish); w.u8(0); w.u16(0); w.string(normalizePunctuationASCII(s.punctuationASCII));
+    if(s.predictionCapable) { w.u8(s.predictionEnabled); w.u8(s.includesCustomPhrases); }
     if(s.includesCustomPhrases) {
         require(s.customPhrases.size()<=1024,"Too many custom phrases");
         w.u32(uint32_t(s.customPhrases.size()));
@@ -159,7 +169,7 @@ Bytes encodeState(const State &s) {
     return w.data;
 }
 State decodeState(const Bytes &data) {
-    Reader r(data); auto schema=r.schema(); require(schema>=4 && schema<=9,"Unsupported state schema"); State s;
+    Reader r(data); auto schema=r.schema(); require(schema>=4 && schema<=10,"Unsupported state schema"); State s;
     s.includesCustomPhrases=schema>=9;
     s.mode=r.u8(); s.dictionary=r.u8(); s.scheme=r.u8(); s.flags=r.u8(); s.fuzzy=r.u32();
     s.pageKeys=r.u8(); s.completionKey=r.u8(); s.pageSize=r.u8(); require(r.u8()==0,"Invalid state flags");
@@ -173,7 +183,13 @@ State decodeState(const Bytes &data) {
         s.autoEnglish=enabled; s.punctuationASCII=r.string();
         require(s.punctuationASCII==normalizePunctuationASCII(s.punctuationASCII),"Invalid punctuation symbols");
     }
-    if(schema>=9) {
+    s.predictionCapable=schema==10;
+    if(s.predictionCapable) {
+        auto enabled=r.u8(), phrases=r.u8();
+        require(enabled<=1 && phrases<=1,"Invalid prediction preference");
+        s.predictionEnabled=enabled; s.includesCustomPhrases=phrases;
+    }
+    if(s.includesCustomPhrases) {
         auto count=r.u32(); require(count<=1024,"Too many custom phrases");
         for(uint32_t i=0;i<count;++i) {
             CustomPhrase phrase{r.string(),r.string()};
@@ -197,7 +213,11 @@ bool EngineClient::connect(const std::string &path) {
     int enabled=1; setsockopt(fd_,SOL_SOCKET,SO_NOSIGPIPE,&enabled,sizeof(enabled));
     address.sun_family=AF_UNIX; address.sun_len=sizeof(address); memcpy(address.sun_path,path.c_str(),path.size()+1);
     if(::connect(fd_,reinterpret_cast<sockaddr *>(&address),sizeof(address))!=0) { disconnect(); return false; }
-    try { transact(5,{}); return true; } catch(...) { disconnect(); return false; }
+    try {
+        transact(5,{});
+        predictionCapable_=transact(3,{'C','A','S','P',1,0,1,0})==Bytes({'C','A','S','A',1,0,1,0});
+        return true;
+    } catch(...) { disconnect(); return false; }
 }
 static void transfer(int fd, uint8_t *data, size_t size, bool sending,
                      std::chrono::steady_clock::time_point deadline) {
@@ -230,14 +250,14 @@ Bytes EngineClient::receive(uint16_t type,uint64_t id,uint64_t generation,
     transfer(fd_,reply.data(),reply.size(),false,deadline);
     if(flags&2) { Reader e(reply); require(e.schema()==1,"Invalid engine error"); e.u32(); throw std::runtime_error(e.string()); }
     // Requests answered with an engine result (11): key, poll, remove, action, pages.
-    require(kind==((type==10 || type==17 || type==18 || type==19 || type==21)?11:type),"Unexpected IPC response");
+    require(kind==((type==10 || type==17 || type==18 || type==19 || type==21 || type==23 || type==24)?11:(type==3?4:type)),"Unexpected IPC response");
     return reply;
 }
 Bytes EngineClient::transact(uint16_t type,const Bytes &payload,int timeoutMs) {
     require(fd_>=0,"Engine is not ready");
     try {
         uint64_t id=++request_;
-        if(type!=12 && type!=17) ++generation_;
+        if(type!=3 && type!=12 && type!=17 && type!=23 && type!=25) ++generation_;
         uint64_t generation=generation_;
         auto request=frame(type,payload,id,generation);
         auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(timeoutMs);
@@ -270,6 +290,26 @@ bool EngineClient::takePoll(Result &result,int waitMs) {
         result=decodeResult(receive(17,id,generation,std::chrono::steady_clock::now()+std::chrono::seconds(1)));
         return true;
     } catch(...) { disconnect(); throw; }
+}
+static Writer predictionRequest(uint64_t token, uint64_t epoch, uint64_t sequence) {
+    Writer w;
+    w.schema(); w.u64(token); w.u64(epoch); w.u64(sequence);
+    return w;
+}
+Result EngineClient::observePrediction(uint64_t token, uint64_t epoch, uint64_t sequence, const std::string &left) {
+    if(!predictionCapable_) return {};
+    auto w=predictionRequest(token,epoch,sequence); w.string(left);
+    return decodeResult(transact(23,w.data));
+}
+Result EngineClient::choosePrediction(uint64_t token, uint64_t epoch, uint64_t sequence, uint64_t revision,
+    int32_t slot, const std::string &expected) {
+    if(!predictionCapable_) return {};
+    auto w=predictionRequest(token,epoch,sequence);
+    w.u64(revision); w.u32(uint32_t(slot)); w.string(expected);
+    return decodeResult(transact(24,w.data));
+}
+void EngineClient::cancelPrediction(uint64_t token, uint64_t epoch, uint64_t sequence) {
+    if(predictionCapable_ && token) transact(25,predictionRequest(token,epoch,sequence).data);
 }
 void EngineClient::active(bool v) { Writer w; w.schema(); w.u8(v); transact(8,w.data); }
 void EngineClient::reset() { transact(7,{}); }
@@ -304,7 +344,9 @@ Result EngineClient::candidateAction(uint64_t revision,int32_t page,int32_t inde
     try { return decodeResult(transact(19,w.data)); } catch(...) { disconnect();throw; }
 }
 void EngineClient::setState(const State &s) {
-    auto payload=encodeState(s);
+    State compatible=s;
+    compatible.predictionCapable=predictionCapable_;
+    auto payload=encodeState(compatible);
     // A full phrase list can exceed 12 MiB and its JSON/database write can
     // take over a second. Allow bounded bulk saves without extending key,
     // polling or ordinary settings deadlines.
