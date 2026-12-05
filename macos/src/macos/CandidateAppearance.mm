@@ -1,6 +1,5 @@
 #import "CustomPhraseEditor.h"
 #import "CandidateAppearance.h"
-#import "ProductName.h"
 #include <cmath>
 
 NSString *CassotisDisplayVersion(void) {
@@ -112,8 +111,6 @@ CassotisCandidateColors CassotisColors(NSInteger theme, NSAppearance *appearance
 @property(nonatomic, strong) NSView *separator;
 @property(nonatomic, strong) NSButton *completion;
 @property(nonatomic, strong) NSTextField *warning;
-@property(nonatomic, strong) NSImageView *logo;
-@property(nonatomic, strong) NSTextField *version;
 @property(nonatomic, strong) NSTextField *debugLabel;
 @property(nonatomic, strong) NSTextField *debugText;
 @end
@@ -158,12 +155,16 @@ CassotisCandidateColors CassotisColors(NSInteger theme, NSAppearance *appearance
     }
     self.separator.frame=NSMakeRect(padding,8+self.rowHeight+2,inner,1);
     self.footer.frame=NSMakeRect(padding,8,inner,self.rowHeight);
-    CGFloat versionWidth=ceil(self.version.intrinsicContentSize.width);
-    CGFloat brandWidth=20+5+versionWidth,brandX=MAX(0,inner-brandWidth);
-    self.logo.frame=NSMakeRect(brandX,floor((self.rowHeight-20)/2),20,20);
-    self.version.frame=NSMakeRect(brandX+25,floor((self.rowHeight-self.version.intrinsicContentSize.height)/2),
-        versionWidth,self.version.intrinsicContentSize.height);
-    CGFloat textWidth=MAX(0,brandX-12),completionX=0;
+    CGFloat textWidth=inner,completionX=0;
+    CGFloat labelWidth=0,naturalBodyWidth=0;
+    if(self.debugLabel) {
+        labelWidth=ceil(self.debugLabel.intrinsicContentSize.width);
+        // A head-truncating label's intrinsic width omits the cell's text insets.
+        if(self.debugText.stringValue.length)
+            naturalBodyWidth=ceil([self.debugText.stringValue sizeWithAttributes:@{NSFontAttributeName:self.debugText.font}].width)+4;
+        CGFloat debugWidth=labelWidth+(naturalBodyWidth>0?5+naturalBodyWidth:0);
+        textWidth=MAX(0,inner-12-MIN(debugWidth,inner/2));
+    }
     if(self.warning) {
         CGFloat warningWidth=MIN(ceil(self.warning.intrinsicContentSize.width),
             self.completion.enabled?MAX(0,(textWidth-12)/2):textWidth);
@@ -176,13 +177,9 @@ CassotisCandidateColors CassotisColors(NSInteger theme, NSAppearance *appearance
     self.completion.frame=NSMakeRect(completionX,0,completionWidth,self.rowHeight);
     if(self.debugLabel) {
         CGFloat left=completionX+(self.completion.enabled?completionWidth+12:0);
-        CGFloat labelWidth=ceil(self.debugLabel.intrinsicContentSize.width),available=MAX(0,inner-left);
+        CGFloat available=MAX(0,inner-left);
         self.debugLabel.hidden=available<labelWidth;
         self.debugText.hidden=self.debugLabel.hidden;
-        // A head-truncating label's intrinsic width omits the cell's text
-        // insets: even two characters can become an ellipsis at that width.
-        CGFloat naturalBodyWidth=self.debugText.stringValue.length?
-            ceil([self.debugText.stringValue sizeWithAttributes:@{NSFontAttributeName:self.debugText.font}].width)+4:0;
         CGFloat bodyWidth=MIN(naturalBodyWidth,MAX(0,available-labelWidth-5));
         CGFloat bodyHeight=MIN(self.rowHeight,self.debugText.intrinsicContentSize.height);
         CGFloat labelHeight=MIN(self.rowHeight,self.debugLabel.intrinsicContentSize.height);
@@ -357,15 +354,6 @@ NSView *CassotisCandidateView(const cassotis::Result &r, CGFloat size, NSString 
     [footer addSubview:completion]; background.completion=completion;
     NSTextField *warning=pinyinWarning(r,font,colors.muted);
     if(warning) { [footer addSubview:warning]; background.warning=warning; }
-    NSString *logoPath=[NSBundle.mainBundle pathForResource:@"Cassotis" ofType:@"png"]?:@"resources/Cassotis.png";
-    NSImage *logo=[[NSImage alloc] initWithContentsOfFile:logoPath];
-    NSImageView *image=[[NSImageView alloc] init]; image.image=logo;
-    image.imageScaling=NSImageScaleProportionallyUpOrDown;
-    image.accessibilityIdentifier=@"candidate-brand-logo"; image.accessibilityLabel=CassotisShortName();
-    [footer addSubview:image]; background.logo=image;
-    NSTextField *version=[NSTextField labelWithString:[NSString stringWithFormat:@"(v%@)",CassotisDisplayVersion()]];
-    version.font=[NSFont systemFontOfSize:11]; version.textColor=colors.muted;
-    version.accessibilityIdentifier=@"candidate-version"; [footer addSubview:version]; background.version=version;
     if(r.debugContextEnabled) {
         NSString *label;
         switch(r.debugContextSource) {
@@ -376,23 +364,23 @@ NSView *CassotisCandidateView(const cassotis::Result &r, CGFloat size, NSString 
         }
         NSString *body=[[str(r.debugContext) componentsSeparatedByCharactersInSet:NSCharacterSet.controlCharacterSet]
             componentsJoinedByString:@" "];
+        NSFont *debugFont=[NSFont systemFontOfSize:11];
         NSTextField *contextLabel=[NSTextField labelWithString:label];
-        contextLabel.font=version.font; contextLabel.textColor=colors.muted;
+        contextLabel.font=debugFont; contextLabel.textColor=colors.muted;
         contextLabel.accessibilityIdentifier=@"candidate-debug-context-source";
         NSTextField *contextText=[NSTextField labelWithString:body];
-        contextText.font=version.font; contextText.textColor=colors.text;
+        contextText.font=debugFont; contextText.textColor=colors.text;
         contextText.alignment=NSTextAlignmentRight; contextText.lineBreakMode=NSLineBreakByTruncatingHead;
         contextText.cell.usesSingleLineMode=YES;
         contextText.accessibilityIdentifier=@"candidate-debug-context";
         contextText.accessibilityLabel=body;
         [footer addSubview:contextLabel]; [footer addSubview:contextText];
         background.debugLabel=contextLabel; background.debugText=contextText;
-        image.hidden=YES; version.hidden=YES;
     }
     NSView *separator=[[NSView alloc] init]; separator.wantsLayer=YES; separator.layer.backgroundColor=colors.border.CGColor;
     [background addSubview:separator]; background.separator=separator;
-    CGFloat footerWidth=completion.intrinsicContentSize.width+12+20+5+ceil(version.intrinsicContentSize.width);
-    if(warning) footerWidth+=ceil(warning.intrinsicContentSize.width)+12;
+    CGFloat footerWidth=completion.enabled?completion.intrinsicContentSize.width:0;
+    if(warning) footerWidth+=ceil(warning.intrinsicContentSize.width)+(completion.enabled?12:0);
     background.preferredSize=NSMakeSize(MIN(maximumWidth,MAX(180,MAX(rowWidth,footerWidth)+16)),(rows.count+1)*background.rowHeight+21);
     [background setFrameSize:background.preferredSize]; [background setNeedsLayout:YES]; [background layoutSubtreeIfNeeded];
     return background;

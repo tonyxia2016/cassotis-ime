@@ -103,6 +103,10 @@ int main(int argc, char **argv) { @autoreleasepool {
         field.hideRange=NO; [session activate:field];
     };
     blank(); letters(session,@"nuli");
+    NSButton *completion=button(session.panel.contentView,@"candidate-completion");
+    NSView *footer=completion.superview;
+    check(footer.subviews.count==1 && NSEqualRects(completion.frame,footer.bounds),
+          "completion occupies the full footer when typing valid pinyin");
     const double firstSelection=NSProcessInfo.processInfo.systemUptime;
     key(session,@" ",kVK_Space);
     const double firstReady=NSProcessInfo.processInfo.systemUptime;
