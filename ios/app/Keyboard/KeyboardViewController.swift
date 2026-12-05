@@ -91,7 +91,7 @@ final class KeyboardViewController: CommandKeyboardController {
   @objc private func letterTapped(_ sender: UIButton) {
     if let letter = sender.title(for: .normal) { pressText(letter) }
   }
-  @objc private func spaceTapped() { pressSpecial(5, fallback: " ") }
+  @objc private func spaceTapped() { pressSpace() }
   @objc private func returnTapped() { pressSpecial(3, fallback: "\n") }
   @objc private func deleteTapped() { pressDelete() }
   private var touchGeneration: Int?

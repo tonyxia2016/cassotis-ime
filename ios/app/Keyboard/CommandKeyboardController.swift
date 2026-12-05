@@ -725,6 +725,16 @@ class CommandKeyboardController: UIInputViewController {
     return 0
   }
 
+  /// Decide from the list visible at the tap, before a space might have to wait
+  /// for an earlier candidate selection to finish.
+  func pressSpace() {
+    if showingPrediction {
+      choosePrediction(0)
+    } else {
+      pressSpecial(5, fallback: " ")
+    }
+  }
+
   /// otherwise: what to do on the main thread when the engine passes the key on and
   /// there is no fallback text (backspace deletes from the field).
   func pressSpecial(_ code: UInt16, fallback: String?, otherwise: (() -> Void)? = nil) {
@@ -1390,7 +1400,7 @@ class CommandKeyboardController: UIInputViewController {
       }
       switch token {
       case let key where cursorKeys[key] != nil: pressCursorKey(cursorKeys[key]!)
-      case "_": pressSpecial(5, fallback: " ")
+      case "_": pressSpace()
       case "<": pressDelete()
       case "~": pressSpecial(3, fallback: "\n")
       case "+": loadCandidates(shownCandidates.count, 9)  // the list scrolled to its end

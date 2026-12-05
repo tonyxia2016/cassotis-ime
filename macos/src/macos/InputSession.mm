@@ -1011,18 +1011,21 @@ static NSUInteger predictionRightLength(id<IMKTextInput> client, NSUInteger care
             bool configured=false;
             for(const auto &shortcut:state.shortcuts)
                 if(!shortcut.disabled && shortcut.key==vk && shortcut.modifiers==(key.modifiers&7)) configured=true;
-            if(_result.predictionMode==cassotis::PredictionMode::List && !configured && state.predictionEnabled &&
-                !(key.modifiers&15) && [self predictionPositionMatches]) {
+            if(_result.predictionMode==cassotis::PredictionMode::List && _panel.visible && !configured &&
+                state.predictionEnabled && !(key.modifiers&15) && [self predictionPositionMatches]) {
                 if(key.special==4) { [self clearPrediction]; return YES; }
                 if(key.special==10 || (key.special==9 && _result.selected>=0)) {
                     _result.selected=std::clamp(_result.selected+(key.special==10?1:-1),0,(int)_result.candidates.size()-1);
                     [_panel showResult:_result client:self.client]; return YES;
                 }
-                if(_result.selected>=0) {
-                    int slot=-1;
-                    if(key.special==3 || key.special==5) slot=_result.selected;
-                    else if(key.text.size()==1 && key.text[0]>='1' && key.text[0]<='5') slot=key.text[0]-'1';
-                    if(slot>=0 && (size_t)slot<_result.candidates.size()) { [self choosePrediction:slot]; return YES; }
+                // Space defaults to the first item. Return needs an explicit highlight.
+                if(key.special==5 || (key.special==3 && _result.selected>=0)) {
+                    [self choosePrediction:std::max(0,_result.selected)];
+                    return YES;
+                }
+                if(!key.special && key.text.size()==1) {
+                    auto slot=_result.selectionKeys.find(key.text[0]);
+                    if(slot<_result.candidates.size()) { [self choosePrediction:slot]; return YES; }
                 }
             }
             [self clearPrediction];

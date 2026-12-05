@@ -108,6 +108,11 @@ int main(int argc, char **argv) { @autoreleasepool {
     const double firstReady=NSProcessInfo.processInfo.systemUptime;
     const double firstObserveMs=(firstReady-field.wroteAt)*1000, firstEndToEndMs=(firstReady-firstSelection)*1000;
     check(session.panel.visible && [field.string isEqual:@"努力"],"prediction panel in AppKit");
+    for(int i=0;i<5;++i) {
+        NSButton *item=button(session.panel.contentView,[NSString stringWithFormat:@"candidate-%d",i]);
+        check([item.attributedTitle.string hasPrefix:[NSString stringWithFormat:@"%d ",i+1]],
+              "number each prediction before keyboard navigation");
+    }
     check(key(session,@"\uF701",kVK_DownArrow),"enter list");
     check(key(session,@"\r",kVK_Return),"accept highlighted item");
     check([field.string isEqual:@"努力学习"],"keyboard choice appends to editor");
@@ -187,7 +192,16 @@ int main(int argc, char **argv) { @autoreleasepool {
     field.simulateEmptyParagraph=NO;
     field.reportZeroLength=NO;
     blank(); effort(session,field); check(key(session,@"\x1b",kVK_Escape) && !session.panel.visible,"passive Escape");
-    blank(); effort(session,field); check(!key(session,@"1",kVK_ANSI_1) && !session.panel.visible,"passive digit");
+    blank(); effort(session,field);
+    check(key(session,@" ",kVK_Space) && [field.string isEqual:@"努力学习"],"Space selects the first prediction");
+    check(key(session,@" ",kVK_Space) && [field.string isEqual:@"努力学习方法"],"Space selects from the next list");
+    check(key(session,@"1",kVK_ANSI_Keypad1,NSEventModifierFlagNumericPad) && [field.string isEqual:@"努力学习方法就是"],
+          "keypad number selects a prediction");
+    blank(); effort(session,field);
+    check(key(session,@"4",kVK_ANSI_4) && [field.string isEqual:@"努力奋斗"],"select fourth prediction directly");
+    check(session.panel.visible && !button(session.panel.contentView,@"candidate-2"),"short prediction list");
+    check(!key(session,@"3",kVK_ANSI_3) && !session.panel.visible && [field.string isEqual:@"努力奋斗"],
+          "unlisted number on a short prediction list reaches the host");
     blank(); effort(session,field);
     NSMenu *inputMenu=[session modeMenuWithTarget:session action:@selector(toggle:)];
     check(session.panel.visible,"IMK rebuilding its menu must preserve a published prediction");
@@ -197,8 +211,9 @@ int main(int argc, char **argv) { @autoreleasepool {
     blank(); effort(session,field); down();
     check(key(session,@"3",kVK_ANSI_3) && [field.string isEqual:@"努力工作"],"select third item by number");
     blank(); effort(session,field); down();
-    check(key(session,@"\uF700",kVK_UpArrow) && key(session,@" ",kVK_Space) &&
-          [field.string isEqual:@"努力学习"],"up at the first item and Space");
+    check(key(session,@"\uF700",kVK_UpArrow),"up at the first item");
+    down();
+    check(key(session,@" ",kVK_Space) && [field.string isEqual:@"努力提高"],"Space confirms the moved highlight");
     blank(); effort(session,field);
     for(int i=0;i<7;++i) down();
     check(key(session,@"\r",kVK_Return) && [field.string isEqual:@"努力做到"],"down stops at the last item");
@@ -219,7 +234,8 @@ int main(int argc, char **argv) { @autoreleasepool {
         NSArray *with=result(true), *without=result(false);
         check([with isEqual:without],"passive prediction changed ordinary key handling");
     };
-    comparePassive(@" ",kVK_Space); comparePassive(@"\t",kVK_Tab); comparePassive(@"\r",kVK_Return);
+    comparePassive(@" ",kVK_Space,NSEventModifierFlagControl);
+    comparePassive(@"\t",kVK_Tab); comparePassive(@"\r",kVK_Return);
     comparePassive(@"\uF702",kVK_LeftArrow); comparePassive(@"\uF703",kVK_RightArrow);
     comparePassive(@"\x7f",kVK_Delete); comparePassive(@".",kVK_ANSI_Period);
     comparePassive(@"c",kVK_ANSI_C,NSEventModifierFlagCommand);

@@ -292,7 +292,7 @@ final class KeyboardViewController: CommandKeyboardController, KeysViewDelegate,
   func delete() { pressDelete() }
 
   func space() {
-    pressSpecial(5, fallback: " ")
+    pressSpace()
     if keysView.page != .letters { keysView.show(.letters) }  // as the system does
   }
 
