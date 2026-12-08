@@ -19,6 +19,31 @@ static NSString *ns(const std::string &text) {
     NSString *value = [[NSString alloc] initWithBytes:text.data() length:text.size() encoding:NSUTF8StringEncoding];
     return value ?: @"";
 }
+@implementation CassotisCandidateChoice {
+@public
+    Candidate word;
+    NSString *query;
+    uint64_t revision;
+    int32_t page, slot;
+}
+- (NSString *)text { return ns(word.text); }
+@end
+
+static NSArray<CassotisCandidateChoice *> *choices(const std::vector<Candidate> &words,
+        NSString *query, uint64_t revision, int32_t page) {
+    NSMutableArray *result = [NSMutableArray arrayWithCapacity:words.size()];
+    for (const auto &word : words) {
+        CassotisCandidateChoice *choice = [CassotisCandidateChoice new];
+        choice->word = word;
+        choice->query = query;
+        choice->revision = revision;
+        choice->page = page;
+        choice->slot = (int32_t)result.count;
+        [result addObject:choice];
+    }
+    return result;
+}
+
 static CassotisKeyResult *wrap(const Result &r) {
     CassotisKeyResult *o = [CassotisKeyResult new];
     o.predictionMode = uint8_t(r.predictionMode);
@@ -35,6 +60,7 @@ static CassotisKeyResult *wrap(const Result &r) {
     o.pages = r.pages;
     o.selected = r.selected;
     o.query = ns(r.query);
+    o.choices = choices(r.candidates, o.query, r.candidateRevision, r.page);
     // As macOS previews it: a custom phrase may span lines.
     std::string completion = r.completion;
     std::replace_if(completion.begin(), completion.end(),
@@ -53,9 +79,10 @@ static CassotisKeyResult *wrap(const Result &r) {
     BOOL _composing, _digitsSelect;
     // The scrolling list (engine thread only): the last result's page, then the
     // pages read after it. _first is that result's page, _read how many pages
-    // _list holds, _size a full page (0 when there is one page).
-    std::vector<std::string> _list;
-    int32_t _first, _read, _pageCount, _size, _enginePage;
+    // _list holds.
+    NSMutableArray<CassotisCandidateChoice *> *_list;
+    NSString *_query;
+    int32_t _first, _read, _pageCount;
     uint64_t _revision;
     MemorySnapshot _beforeOpen, _afterOpen;
     double _openSeconds;
@@ -133,22 +160,23 @@ static CassotisKeyResult *wrap(const Result &r) {
 - (BOOL)composing { return _composing; }
 - (BOOL)digitsSelect { return _digitsSelect; }
 // A result the keyboard draws: what is composed, and a new scrolling list.
-- (void)track:(const Result &)r {
+- (CassotisKeyResult *)track:(const Result &)r {
+    CassotisKeyResult *result = wrap(r);
     _composing = !r.preedit.empty();
     _digitsSelect = _composing && r.selectionKeys == "123456789";
-    _list.clear();
-    for (const auto &c : r.candidates) _list.push_back(c.text);
+    _list = [result.choices mutableCopy];
+    _query = result.query;
     _first = r.page;
     _read = 1;
     _pageCount = r.pages;
-    _enginePage = r.page;
-    _size = r.pages > r.page + 1 ? int32_t(r.candidates.size()) : 0;
     _revision = r.candidateRevision;
+    return result;
 }
 - (void)forget {
     _composing = _digitsSelect = NO;
-    _list.clear();
-    _first = _enginePage = _pageCount = _size = 0;
+    _list = nil;
+    _query = nil;
+    _first = _pageCount = 0;
     _read = 1;
     _revision = 0;
 }
@@ -157,16 +185,19 @@ static CassotisKeyResult *wrap(const Result &r) {
 - (CassotisKeyResult *)keyResult:(const Key &)k label:(const char *)label {
     try {
         Result r = _client.key(k);
-        [self track:r];
-        return wrap(r);
+        return [self track:r];
     } catch (const std::exception &e) {
         NSLog(@"%s: %s", label, e.what());
         [self forget];
         return [CassotisKeyResult new];
     }
 }
-- (NSArray<NSString *> *)candidatesFrom:(int32_t)start count:(int32_t)count end:(BOOL *)end {
-    while (_size > 0 && _revision && int32_t(_list.size()) < start + count &&
+- (NSArray<CassotisCandidateChoice *> *)candidatesFrom:(int32_t)start count:(int32_t)count revision:(uint64_t)revision end:(BOOL *)end {
+    if (revision != _revision) {
+        if (end) *end = YES;
+        return @[];
+    }
+    while (_revision && (int32_t)_list.count < start + count &&
            _first + _read < _pageCount) {
         int32_t next = _first + _read;
         Result r;
@@ -175,7 +206,7 @@ static CassotisKeyResult *wrap(const Result &r) {
         int32_t before = _read;
         for (const auto &page : r.candidatePages) {
             if (page.page != _first + _read) break;
-            for (const auto &c : page.candidates) _list.push_back(c.text);
+            [_list addObjectsFromArray:choices(page.candidates, _query, _revision, page.page)];
             ++_read;
         }
         // The list changed under us, or the engine has no copy of that page:
@@ -183,25 +214,20 @@ static CassotisKeyResult *wrap(const Result &r) {
         if (!r.handled || _read == before) _pageCount = _first + _read;
     }
     if (end) *end = _first + _read >= _pageCount;
-    NSMutableArray<NSString *> *more = [NSMutableArray array];
-    for (size_t i = size_t(std::max(0, start)); i < _list.size(); ++i) [more addObject:ns(_list[i])];
-    return more;
+    if (start < 0 || (NSUInteger)start >= _list.count) return @[];
+    return [_list subarrayWithRange:NSMakeRange(start, _list.count - start)];
 }
-- (CassotisKeyResult *)selectCandidate:(int32_t)index {
-    int32_t page = _first, slot = index;
-    if (_size > 0) { page = _first + index / _size; slot = index % _size; }
-    if (index < 0 || slot >= 9 || page >= std::max(_pageCount, 1)) return nil;
+- (CassotisKeyResult *)selectChoice:(CassotisCandidateChoice *)choice {
+    if (!choice->revision) return nil;
     try {
-        // Picking from a later page is navigation, so the paging keys are right here.
-        while (_enginePage != page) {
-            Key k; k.special = _enginePage < page ? 14 : 13;  // page down : page up
-            Result r = _client.key(k);
-            if (r.page == _enginePage) return nil;
-            _enginePage = r.page;
-        }
-    } catch (const std::exception &e) { NSLog(@"page: %s", e.what()); [self forget]; return nil; }
-    Key k; k.text = std::to_string(slot + 1);
-    return [self keyResult:k label:"select"];
+        Result r = _client.candidateAction(choice->revision, choice->page, choice->slot, false,
+                                           choice->query.UTF8String, choice->word);
+        return r.handled ? [self track:r] : nil;
+    } catch (const std::exception &e) {
+        NSLog(@"select: %s", e.what());
+        [self forget];
+        return nil;
+    }
 }
 - (CassotisKeyResult *)observePrediction:(uint64_t)token epoch:(uint64_t)epoch sequence:(uint64_t)sequence
                                 leftText:(NSString *)text {
@@ -284,8 +310,7 @@ static CassotisKeyResult *wrap(const Result &r) {
 - (CassotisKeyResult *)poll {
     try {
         Result r = _client.poll();
-        if (r.handled) [self track:r];
-        return wrap(r);
+        return r.handled ? [self track:r] : wrap(r);
     } catch (const std::exception &e) { NSLog(@"poll: %s", e.what()); return [CassotisKeyResult new]; }
 }
 - (void)setDebugMode:(BOOL)on {

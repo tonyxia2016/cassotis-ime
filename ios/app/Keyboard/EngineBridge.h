@@ -5,10 +5,16 @@ NS_ASSUME_NONNULL_BEGIN
 // Objective-C face of EngineClient + replay.cpp for the Swift keyboard. Every
 // instance method must run on the one engine thread (see cassotis_core.h);
 // the class methods are safe anywhere.
+// A selectable word as it was published, including the page of a scrolled row.
+@interface CassotisCandidateChoice : NSObject
+@property(nonatomic, readonly) NSString *text;
+@end
+
 @interface CassotisKeyResult : NSObject
 @property(nonatomic, copy) NSString *preedit;
 @property(nonatomic, copy) NSString *commit;
 @property(nonatomic, copy) NSArray<NSString *> *candidates;
+@property(nonatomic, copy) NSArray<CassotisCandidateChoice *> *choices;
 @property(nonatomic) BOOL handled;
 @property(nonatomic) uint8_t predictionMode;
 @property(nonatomic) uint64_t predictionToken;
@@ -82,11 +88,9 @@ NS_ASSUME_NONNULL_BEGIN
 // scrolls: candidates start..start+count, reading pages from the engine as
 // needed (read-only, so space still takes the first one and the deferred
 // model ranking still applies). end: nothing after these.
-- (NSArray<NSString *> *)candidatesFrom:(int32_t)start count:(int32_t)count end:(BOOL *)end;
-// Picks the index-th candidate of that list: pages the engine there if it is
-// past the first page, then presses its digit. nil when the engine could not
-// reach that page, so nothing changed.
-- (nullable CassotisKeyResult *)selectCandidate:(int32_t)index;
+- (NSArray<CassotisCandidateChoice *> *)candidatesFrom:(int32_t)start count:(int32_t)count revision:(uint64_t)revision end:(BOOL *)end;
+// The engine verifies the exact word and reading that were visible when touched.
+- (nullable CassotisKeyResult *)selectChoice:(CassotisCandidateChoice *)choice;
 // The text before the caret, for context ranking and learning; nil when the
 // host does not report it (a secure field, say), which clears the old one.
 - (void)setLeftContext:(nullable NSString *)text;

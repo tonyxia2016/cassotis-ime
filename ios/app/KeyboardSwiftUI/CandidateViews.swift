@@ -3,12 +3,46 @@ import UIKit
 @MainActor
 protocol CandidateViewsDelegate: AnyObject {
   /// index counts the whole list, scrolled parts included.
-  func pickCandidate(_ index: Int)
+  func selectionForCandidate(at index: Int) -> (() -> Void)?
   /// The list was scrolled near its end: read the next pages.
   func loadMoreCandidates()
   func candidatesExpanded(_ expanded: Bool)
   /// The completion row was tapped: take its completion.
   func completionTapped()
+}
+
+private final class CandidateLabel: UILabel {
+  var select: (() -> Void)?
+}
+
+/// A scroll can cancel the gesture. A refresh between touch-down and recognition
+/// keeps the action for the row that was under the finger.
+private final class CandidateTap: UITapGestureRecognizer, UIGestureRecognizerDelegate {
+  private let selectionAt: (CGPoint) -> (() -> Void)?
+  private var selection: (() -> Void)?
+
+  init(selectionAt: @escaping (CGPoint) -> (() -> Void)?) {
+    self.selectionAt = selectionAt
+    super.init(target: nil, action: nil)
+    delegate = self
+    addTarget(self, action: #selector(recognized))
+  }
+
+  func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+    selection = selectionAt(touch.location(in: view))
+    return selection != nil
+  }
+
+  @objc private func recognized() {
+    guard let selection else { return }
+    UIDevice.current.playInputClick()
+    selection()
+  }
+
+  override func reset() {
+    super.reset()
+    selection = nil
+  }
 }
 
 /// The row above the candidates for the one Tab completion the engine offers: a longer
@@ -68,13 +102,16 @@ final class CompletionRowView: UIView {
 
 /// The strip above the keys: empty while nothing is typed, the candidates in one row
 /// that scrolls while something is, and a chevron that opens them as a grid.
-final class CandidateBarView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegate {
+final class CandidateBarView: UIView, UIScrollViewDelegate {
   weak var delegate: CandidateViewsDelegate?
   private let scroll = UIScrollView()
   private let chevron = UIButton(type: .system)
-  private var items: [UILabel] = []
+  private var items: [CandidateLabel] = []
+  // UIKit may deliver a touch after set() but before the replacement labels
+  // have frames. Keep the last laid-out rows and their actions until then.
+  private var drawnItems: [CandidateLabel] = []
+  private var resetOffset = false
   private(set) var candidates: [String] = []
-  private var revision: UInt64 = 0, touchRevision: UInt64 = 0
   var allowsExpansion = true
   private var selected = 0
   private var more = false
@@ -92,9 +129,14 @@ final class CandidateBarView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
     addSubview(scroll)
     chevron.addTarget(self, action: #selector(toggle), for: .touchUpInside)
     addSubview(chevron)
-    let tap = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
-    tap.delegate = self
-    scroll.addGestureRecognizer(tap)
+    scroll.addGestureRecognizer(CandidateTap { [weak self] point in
+      guard let self else { return nil }
+      // The gaps between labels belong to the nearest visible candidate.
+      let nearest = self.drawnItems.min {
+        abs($0.frame.midX - point.x) < abs($1.frame.midX - point.x)
+      }
+      return nearest?.select
+    })
     update()
   }
 
@@ -103,13 +145,12 @@ final class CandidateBarView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
   private var dark: Bool { traitCollection.userInterfaceStyle == .dark }
 
   func set(_ candidates: [String], selected: Int, more: Bool) {
-    revision &+= 1
     self.candidates = candidates
     self.selected = selected
     self.more = more
     if candidates.isEmpty { expanded = false }
+    resetOffset = true
     rebuild()
-    scroll.contentOffset = .zero
   }
 
   func append(_ candidates: [String], more: Bool) {
@@ -131,7 +172,8 @@ final class CandidateBarView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
   private func rebuild() {
     items.forEach { $0.removeFromSuperview() }
     items = candidates.enumerated().map { index, text in
-      let label = UILabel()
+      let label = CandidateLabel()
+      label.select = delegate?.selectionForCandidate(at: index)
       label.text = text
       label.font = index == selected ? Self.selectedFont : Self.font
       label.textColor = KeyboardTheme.label(dark)
@@ -170,27 +212,16 @@ final class CandidateBarView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
       x += width + 22
     }
     scroll.contentSize = CGSize(width: x, height: bounds.height)
+    drawnItems = items
+    if resetOffset {
+      resetOffset = false
+      scroll.contentOffset = .zero
+    }
     // A row too short to scroll never reaches its end: read on now.
     if more && !items.isEmpty && x <= scroll.bounds.width {
       more = false
       delegate?.loadMoreCandidates()
     }
-  }
-
-  func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-    touchRevision = revision
-    return true
-  }
-
-  @objc private func tapped(_ gesture: UITapGestureRecognizer) {
-    guard touchRevision == revision else { return }
-    let point = gesture.location(in: scroll)
-    // The nearest item: the gaps between candidates belong to one too.
-    guard let index = items.indices.min(by: {
-      abs(items[$0].frame.midX - point.x) < abs(items[$1].frame.midX - point.x)
-    }) else { return }
-    UIDevice.current.playInputClick()
-    delegate?.pickCandidate(index)
   }
 
   func scrollViewDidScroll(_ scrollView: UIScrollView) {
@@ -206,9 +237,10 @@ final class CandidateBarView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
 final class CandidateGridView: UIView, UIScrollViewDelegate {
   weak var delegate: CandidateViewsDelegate?
   private let scroll = UIScrollView()
-  private var cells: [UILabel] = []
+  private var cells: [CandidateLabel] = []
+  private var drawnCells: [CandidateLabel] = []
+  private var resetOffset = false
   private var lines: [CALayer] = []
-  private var candidates: [String] = []
   private var more = false
 
   override init(frame: CGRect) {
@@ -217,7 +249,10 @@ final class CandidateGridView: UIView, UIScrollViewDelegate {
     scroll.keyboardStyle()
     scroll.delegate = self
     addSubview(scroll)
-    scroll.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tapped(_:))))
+    scroll.addGestureRecognizer(CandidateTap { [weak self] point in
+      guard let self else { return nil }
+      return self.drawnCells.first(where: { $0.frame.contains(point) })?.select
+    })
   }
 
   required init?(coder: NSCoder) { fatalError() }
@@ -225,27 +260,17 @@ final class CandidateGridView: UIView, UIScrollViewDelegate {
   private var dark: Bool { traitCollection.userInterfaceStyle == .dark }
 
   func set(_ candidates: [String], more: Bool) {
-    self.candidates = candidates
-    self.more = more
     cells.forEach { $0.removeFromSuperview() }
-    cells = candidates.map { text in
-      let label = UILabel()
-      label.text = text
-      label.font = CandidateBarView.font
-      label.textAlignment = .center
-      label.textColor = KeyboardTheme.label(dark)
-      scroll.addSubview(label)
-      return label
-    }
-    scroll.contentOffset = .zero
-    setNeedsLayout()
+    cells.removeAll(keepingCapacity: true)
+    resetOffset = true
+    append(candidates, more: more)
   }
 
   func append(_ candidates: [String], more: Bool) {
     self.more = more
-    self.candidates += candidates
     for text in candidates {
-      let label = UILabel()
+      let label = CandidateLabel()
+      label.select = delegate?.selectionForCandidate(at: cells.count)
       label.text = text
       label.font = CandidateBarView.font
       label.textAlignment = .center
@@ -289,18 +314,16 @@ final class CandidateGridView: UIView, UIScrollViewDelegate {
       lines.append(line)
       lineY += rowHeight
     }
+    drawnCells = cells
+    if resetOffset {
+      resetOffset = false
+      scroll.contentOffset = .zero
+    }
     // A grid that fits without scrolling never reaches its end: read on now.
     if more && !cells.isEmpty && height <= bounds.height {
       more = false
       delegate?.loadMoreCandidates()
     }
-  }
-
-  @objc private func tapped(_ gesture: UITapGestureRecognizer) {
-    let point = gesture.location(in: scroll)
-    guard let index = cells.firstIndex(where: { $0.frame.contains(point) }) else { return }
-    UIDevice.current.playInputClick()
-    delegate?.pickCandidate(index)
   }
 
   func scrollViewDidScroll(_ scrollView: UIScrollView) {

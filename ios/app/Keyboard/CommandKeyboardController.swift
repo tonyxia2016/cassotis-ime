@@ -126,6 +126,8 @@ class CommandKeyboardController: UIInputViewController {
   private var lastResult = CassotisKeyResult()
   /// The list on screen: the result's candidates, then what scrolling read.
   private(set) var shownCandidates: [String] = []
+  private var shownChoices: [CassotisCandidateChoice] = []
+  private var drawnInputSequence: UInt64 = 0
   private(set) var candidateGeneration = 0
   private static let predictionContextLimit = 64
   private var predictionEpoch: UInt64 = 1
@@ -261,6 +263,7 @@ class CommandKeyboardController: UIInputViewController {
       lastResult = CassotisKeyResult()
       candidateGeneration &+= 1
       shownCandidates = []
+      shownChoices = []
       showCandidates([], preedit: "", selected: -1, more: false)
     }
   }
@@ -790,6 +793,7 @@ class CommandKeyboardController: UIInputViewController {
       lastResult = CassotisKeyResult()
       candidateGeneration &+= 1
       shownCandidates = []
+      shownChoices = []
       showCandidates([], preedit: "", selected: -1, more: false)
       showCompletion("", predicted: false)
     }
@@ -1036,33 +1040,52 @@ class CommandKeyboardController: UIInputViewController {
     }
   }
 
-  /// index counts the whole list on screen, scrolled pages included.
-  func pickCandidate(_ index: Int) {
-    if showingPrediction { choosePrediction(index); return }
-    guard pendingChoice == 0, !shownCandidates.isEmpty else { return }
-    let sequence = beginPredictionInput()
-    withEngine {
-      guard let result = Self.engine.selectCandidate(Int32(index)) else { return }
-      DispatchQueue.main.async { self.apply(result, sequence: sequence) }
-      if result.pending { self.pollWhenIdle() }
+  /// Capture the displayed row at touch-down. A poll can change its slot while
+  /// the finger is down or while the selection waits on the engine thread.
+  func selectionForCandidate(at index: Int) -> (() -> Void)? {
+    guard pendingChoice == 0, shownCandidates.indices.contains(index) else { return nil }
+    let input = inputSequence
+    if showingPrediction {
+      let generation = candidateGeneration
+      return { [weak self] in
+        guard let self, self.inputSequence == input, self.candidateGeneration == generation,
+          self.showingPrediction else { return }
+        self.choosePrediction(index)
+      }
+    }
+    guard shownChoices.indices.contains(index), !preedit.isEmpty else { return nil }
+    let choice = shownChoices[index], composition = preedit
+    return { [weak self] in
+      guard let self, self.inputSequence == input, self.preedit == composition,
+        !self.showingPrediction else { return }
+      let sequence = self.beginPredictionInput()
+      self.withEngine {
+        guard let result = Self.engine.select(choice) else { return }
+        DispatchQueue.main.async { self.apply(result, sequence: sequence) }
+        if result.pending { self.pollWhenIdle() }
+      }
     }
   }
+
+  func pickCandidate(_ index: Int) { selectionForCandidate(at: index)?() }
 
   /// The list on screen scrolled near its end: candidates from start on. Read when
   /// the engine thread has nothing else to do; dropped if the list changed.
   func loadCandidates(_ start: Int, _ count: Int) {
     guard !showingPrediction else { return }
     guard Self.engineState == 2 else { return }
-    let generation = candidateGeneration
+    let generation = candidateGeneration, revision = lastResult.revision
     Self.thread.runAfterIdle { [weak self] in
       var end = ObjCBool(false)
-      let more = Self.engine.candidates(from: Int32(start), count: Int32(count), end: &end)
+      let more = Self.engine.candidates(from: Int32(start), count: Int32(count), revision: revision, end: &end)
       DispatchQueue.main.async {
         guard let self, generation == self.candidateGeneration,
           start == self.shownCandidates.count
         else { return }
-        self.shownCandidates.append(contentsOf: more)
-        self.appendCandidates(more, end: end.boolValue || more.isEmpty)
+        let words = more.map(\.text)
+        self.shownChoices.append(contentsOf: more)
+        self.shownCandidates.append(contentsOf: words)
+        self.appendCandidates(words, end: end.boolValue || more.isEmpty)
       }
     }
   }
@@ -1078,7 +1101,7 @@ class CommandKeyboardController: UIInputViewController {
   func apply(_ result: CassotisKeyResult, sequence: UInt64? = nil) {
     // A poll that brings only the Tab completion leaves the list as it is drawn,
     // scrolled pages and all.
-    let sameList = result.commit.isEmpty && result.preedit == preedit
+    let sameList = drawnInputSequence == inputSequence && result.commit.isEmpty && result.preedit == preedit
       && result.predictionMode == lastResult.predictionMode && result.predictionToken == lastResult.predictionToken
       && result.revision == lastResult.revision && result.candidates == lastResult.candidates && result.page == lastResult.page
       && result.pages == lastResult.pages && result.selected == lastResult.selected
@@ -1096,8 +1119,10 @@ class CommandKeyboardController: UIInputViewController {
       if preedit.isEmpty { textDocumentProxy.unmarkText() }
     }
     if !sameList {
+      drawnInputSequence = inputSequence
       candidateGeneration &+= 1
       shownCandidates = result.candidates
+      shownChoices = result.choices
       showCandidates(
         result.candidates, preedit: preedit, selected: Int(result.selected),
         more: result.pages > result.page + 1)

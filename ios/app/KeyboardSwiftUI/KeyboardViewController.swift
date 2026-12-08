@@ -339,9 +339,12 @@ final class KeyboardViewController: CommandKeyboardController, KeysViewDelegate,
 
   // MARK: - Candidates
 
-  override func pickCandidate(_ index: Int) {
-    collapseGrid()
-    super.pickCandidate(index)
+  override func selectionForCandidate(at index: Int) -> (() -> Void)? {
+    guard let select = super.selectionForCandidate(at: index) else { return nil }
+    return { [weak self] in
+      self?.collapseGrid()
+      select()
+    }
   }
 
   func loadMoreCandidates() { loadCandidates(shownCandidates.count, 27) }

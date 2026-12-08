@@ -224,7 +224,7 @@ bool EngineClient::connect(const std::string &dictionary, const std::string &use
 Bytes EngineClient::transact(uint16_t type,const Bytes &payload) {
     require(open_,"Engine is not ready");
     uint64_t id=++request_;
-    if(type!=3 && type!=12 && type!=17 && type!=23 && type!=25) ++generation_;
+    if(type!=3 && type!=12 && type!=17 && type!=21 && type!=23 && type!=25) ++generation_;
     uint64_t generation=generation_; Writer w;
     w.u32(0x4d495343); w.u16(1); w.u16(0); w.u16(type); w.u16(0); w.u32(0);
     w.u64(id); w.u64(1); w.u64(generation); w.u32(uint32_t(payload.size()));

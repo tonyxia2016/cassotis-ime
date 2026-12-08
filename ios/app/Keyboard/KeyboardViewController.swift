@@ -5,7 +5,6 @@ import UIKit
 final class KeyboardViewController: CommandKeyboardController {
   private let candidateBar = UIStackView()
   private var candidateButtons: [UIButton] = []
-  private var candidates: [String] = []
 
   // MARK: - Layout
 
@@ -94,19 +93,17 @@ final class KeyboardViewController: CommandKeyboardController {
   @objc private func spaceTapped() { pressSpace() }
   @objc private func returnTapped() { pressSpecial(3, fallback: "\n") }
   @objc private func deleteTapped() { pressDelete() }
-  private var touchGeneration: Int?
-  @objc private func candidateCancelled() { touchGeneration = nil }
-  @objc private func candidateDown(_ sender: UIButton) { touchGeneration = candidateGeneration }
+  private var touchSelection: (() -> Void)?
+  @objc private func candidateCancelled() { touchSelection = nil }
+  @objc private func candidateDown(_ sender: UIButton) { touchSelection = selectionForCandidate(at: sender.tag) ?? {} }
   @objc private func candidateTapped(_ sender: UIButton) {
-    defer { touchGeneration = nil }
-    if (touchGeneration == nil || touchGeneration == candidateGeneration) && sender.tag < candidates.count {
-      pickCandidate(sender.tag)
-    }
+    let select = touchSelection ?? selectionForCandidate(at: sender.tag)
+    touchSelection = nil
+    select?()
   }
 
   // Five buttons, no scrolling: the measurement floor needs no more.
   override func showCandidates(_ candidates: [String], preedit: String, selected: Int, more: Bool) {
-    self.candidates = candidates
     for (index, button) in candidateButtons.enumerated() {
       if index < candidates.count {
         button.setTitle(candidates[index], for: .normal)
