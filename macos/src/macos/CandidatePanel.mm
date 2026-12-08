@@ -28,8 +28,10 @@ NSRect CassotisPanelFrameAtCaret(NSRect caret, NSSize size, NSRect visible) {
 @implementation CassotisCandidatePanel {
     NSUInteger _revision;
     __weak id _lastClient;
-    std::string _lastQuery;
+    std::string _lastQuery, _lastPreedit;
     NSRect _lastCaret, _lastVisible;
+    NSPoint _pointerAtPresentation;
+    BOOL _trackingClick, _hovering;
 }
 - (instancetype)init {
     self=[super initWithContentRect:NSMakeRect(0,0,300,100)
@@ -47,10 +49,27 @@ NSRect CassotisPanelFrameAtCaret(NSRect caret, NSSize size, NSRect visible) {
 }
 - (BOOL)canBecomeKeyWindow { return NO; }
 - (BOOL)canBecomeMainWindow { return NO; }
+- (BOOL)holdsCandidatesUnderPointer {
+    if(_trackingClick) return YES;
+    NSPoint point=NSEvent.mouseLocation;
+    if(!self.visible || !NSPointInRect(point,self.frame)) {
+        _pointerAtPresentation=point; _hovering=NO;
+    } else if(!NSEqualPoints(point,_pointerAtPresentation)) _hovering=YES;
+    return _hovering;
+}
+- (void)sendEvent:(NSEvent *)event {
+    if(event.type!=NSEventTypeLeftMouseDown) { [super sendEvent:event]; return; }
+    _trackingClick=YES;
+    @try { [super sendEvent:event]; }
+    @finally { _trackingClick=NO; }
+}
 - (void)clicked:(NSButton *)sender {
     // An event queued before a candidate refresh must not select the new row
     // at the old numerical position.
-    if([sender isDescendantOf:self.contentView] && self.selection) self.selection(sender.tag);
+    if(![sender isDescendantOf:self.contentView]) return;
+    const auto *choice=CassotisChoiceForButton(sender);
+    if(choice && self.wordSelection) self.wordSelection(*choice);
+    else if(self.selection) self.selection(sender.tag);
 }
 - (void)deleteClicked:(id)sender {
     if([sender isKindOfClass:NSButton.class]) {
@@ -62,7 +81,11 @@ NSRect CassotisPanelFrameAtCaret(NSRect caret, NSSize size, NSRect visible) {
     }
 }
 - (void)showResult:(const cassotis::Result &)r client:(id)client {
+    [self showResult:r client:client refreshing:NO];
+}
+- (void)showResult:(const cassotis::Result &)r client:(id)client refreshing:(BOOL)refreshing {
     ++_revision;
+    if(!refreshing) { _pointerAtPresentation=NSEvent.mouseLocation; _hovering=_trackingClick; }
     const bool prediction=r.predictionMode==cassotis::PredictionMode::List;
     if((r.preedit.empty() && !prediction) || (r.candidates.empty() && r.rawInput.empty() && r.completion.empty() && r.warnings.empty())) { [self orderOut:nil]; return; }
     NSRect caret=NSMakeRect(NSEvent.mouseLocation.x,NSEvent.mouseLocation.y,1,20);
@@ -74,10 +97,13 @@ NSRect CassotisPanelFrameAtCaret(NSRect caret, NSSize size, NSRect visible) {
     for(NSScreen *candidate in NSScreen.screens) if(NSPointInRect(anchor,candidate.frame)) { screen=candidate; break; }
     NSRect visible=screen.visibleFrame;
     NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
-    self.contentView=CassotisCandidateView(r,CassotisCandidateFontSize(defaults),
+    BOOL reuse=refreshing && self.visible && _lastClient==client && !r.preedit.empty() &&
+        r.preedit==_lastPreedit && r.query==_lastQuery;
+    NSView *view=CassotisCandidateView(r,CassotisCandidateFontSize(defaults),
         [defaults stringForKey:@"CandidateFontFamily"],CassotisCandidateTheme(defaults),
         visible.size.width-16,NSApp.effectiveAppearance,
-        self,@selector(clicked:),@selector(deleteClicked:),_revision,self.completionKey);
+        self,@selector(clicked:),@selector(deleteClicked:),_revision,self.completionKey,reuse?self.contentView:nil);
+    if(view!=self.contentView) self.contentView=view;
     NSSize fitting=self.contentView.fittingSize;
     fitting.width=MAX(180,fitting.width);
     NSRect anchorCaret=caret;
@@ -85,7 +111,7 @@ NSRect CassotisPanelFrameAtCaret(NSRect caret, NSSize size, NSRect visible) {
         fabs(NSMinY(caret)-NSMinY(_lastCaret))<0.5 && NSEqualRects(visible,_lastVisible))
         anchorCaret.origin.x=NSMinX(self.frame);
     [self setFrame:CassotisPanelFrameAtCaret(anchorCaret,fitting,visible) display:YES];
-    _lastClient=client; _lastQuery=r.query; _lastCaret=caret; _lastVisible=visible;
+    _lastClient=client; _lastQuery=r.query; _lastPreedit=r.preedit; _lastCaret=caret; _lastVisible=visible;
     [self orderFrontRegardless];
 }
 @end

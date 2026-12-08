@@ -1,4 +1,5 @@
 #import "InputSession.h"
+#import "CandidateAppearance.h"
 #import "SettingsController.h"
 #import "ProductName.h"
 #import "RuntimeLog.h"
@@ -336,6 +337,7 @@ static bool mouseDownAfter(NSTimeInterval timestamp) {
             name:NSMenuDidBeginTrackingNotification object:nil];
         __weak CassotisInputSession *weak=self;
         _panel.selection=^(NSInteger index){ [weak selectCandidate:index]; };
+        _panel.wordSelection=^(const CassotisCandidateChoice &choice){ [weak selectDisplayedWord:choice]; };
         _panel.deletion=^(NSInteger index){ [weak deleteCandidate:index]; };
     } return self;
 }
@@ -775,6 +777,9 @@ static NSUInteger predictionRightLength(id<IMKTextInput> client, NSUInteger care
     } catch(...) { [self clearPrediction]; }
 }
 - (void)apply:(const cassotis::Result &)r {
+    [self apply:r refreshing:NO];
+}
+- (void)apply:(const cassotis::Result &)r refreshing:(BOOL)refreshing {
     if(!r.preedit.empty()) [self cancelModeFeedback];
     BOOL settling=r.predictionMode==cassotis::PredictionMode::Commit && [self prepareMarkedEmptyLine:str(_result.preedit).length];
     _result=r;
@@ -800,7 +805,7 @@ static NSUInteger predictionRightLength(id<IMKTextInput> client, NSUInteger care
                 [self expectPredictionAfter:str(r.commit) settlingEmptyLine:settling];
                 if(_result.predictionMode!=cassotis::PredictionMode::List) [_panel orderOut:nil];
             } else {
-                [_panel showResult:r client:client];
+                [_panel showResult:r client:client refreshing:refreshing];
                 if(r.preedit.empty()) { _predictionLeft=nil; _predictionRight=nil; _predictionClient=nil; }
             }
         }
@@ -841,13 +846,19 @@ static NSUInteger predictionRightLength(id<IMKTextInput> client, NSUInteger care
     }
     if(!_result.pending) return;
     try {
+        // Ranking can finish while the user aims or holds the mouse. Keep the
+        // displayed targets in place; a click still verifies its original word.
+        if(_panel.holdsCandidatesUnderPointer) {
+            if(!_engine->pollOutstanding()) _engine->sendPoll();
+            return;
+        }
         if(++_pollAttempts>120) { _result.pending=false; return; }
         // With deferred ranking a poll reruns the candidates with the model, which
         // takes tens of milliseconds. Send it and read the answer on a later tick, so
         // the main thread stays free: a key typed meanwhile goes out at once, the
         // engine cuts a letter's pass short, and the poll's stale answer is dropped.
         cassotis::Result result;
-        if(_engine->takePoll(result)) { if(result.handled) [self apply:result]; return; }
+        if(_engine->takePoll(result)) { if(result.handled) [self apply:result refreshing:YES]; return; }
         if(!_engine->pollOutstanding()) _engine->sendPoll();
     }
     catch(...) { [self recover]; }
@@ -1095,6 +1106,13 @@ static NSUInteger predictionRightLength(id<IMKTextInput> client, NSUInteger care
     [self clearStartup];
     try { if(_engine->connected()) _engine->reset(); } catch(...) { _engine->disconnect(); }
     [self apply:cassotis::Result{}];
+}
+- (void)selectDisplayedWord:(const CassotisCandidateChoice &)choice {
+    if(!_active || !_engine->connected() || choice.preedit!=_result.preedit || choice.query!=_result.query) return;
+    _decimalInput={};
+    try {
+        [self apply:_engine->candidateAction(choice.revision,choice.page,choice.index,false,choice.query,choice.word)];
+    } catch(...) { [self recover]; }
 }
 - (void)candidateAction:(NSInteger)tag remove:(BOOL)remove {
     if(!_active || tag<0 || _result.preedit.empty() || !_engine->connected()) return;

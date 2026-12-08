@@ -12,6 +12,14 @@ uses
     nc_candidate_paging, nc_post_commit_prediction;
 
 type
+    // At most one poll is in flight on a client connection. Its previous
+    // visible rows prove which candidate a click during that poll addressed.
+    TncRerankedViewport = record
+        generation, revision, ranked_revision: QWord;
+        query, preedit: string;
+        pages, read_pages: TncCandidatePages;
+    end;
+
     TncEngineContext = class
     private
         FId: QWord;
@@ -29,7 +37,7 @@ type
         FRawInputSelected: Boolean;
         FViewport: TncCandidateViewport;
         FCurrentPage: Integer;
-        FCandidatePages: TncCandidatePages;
+        FCandidatePages, FReadPages: TncCandidatePages;
         FCandidateRevision: QWord;
         FCompletionText: string;
         FCompletionPinyin: string;
@@ -38,8 +46,10 @@ type
         FModifierShortcutCanceled: Boolean;
         FModifierShortcutAction: TncShortcutAction;
         FModifierShortcutKeyCode: Word;
+        procedure AdvanceCandidateRevision;
     public
         Prediction: TncPostCommitPrediction;
+        BeforeRerank: TncRerankedViewport;
         PredictionCapable: Boolean;
         LongCompletionPending, OneKeyRerankPending, LearnedCandidatesInvalid: Boolean;
         // The last key ran without the character LM; the next poll reruns its
@@ -58,6 +68,8 @@ type
         procedure UpdateViewport(const enabled, input_changed: Boolean;
             const current_page, total_pages: Integer; const expand_requested: Boolean);
         procedure PublishCandidatePages(const pages: TncCandidatePages);
+        procedure RememberReadPages(const pages: TncCandidatePages);
+        property ReadPages: TncCandidatePages read FReadPages;
         procedure SetCompletion(const full_pinyin: string;
             const text: string; const source: TncOneKeyCompletionSource = okcs_none);
         procedure BeginModifierShortcut(const action: TncShortcutAction;
@@ -140,6 +152,8 @@ begin
     begin
         if generation_id <> FGeneration then
         begin
+            if BeforeRerank.generation <> FGeneration then
+                BeforeRerank := Default(TncRerankedViewport);
             LongCompletionPending := False;
             OneKeyRerankPending := False;
             CharLmRerankPending := False;
@@ -161,6 +175,7 @@ end;
 procedure TncEngineContext.ClearComposition;
 begin
     Prediction.Clear;
+    BeforeRerank := Default(TncRerankedViewport);
     LearnedCandidatesInvalid := False;
     LongCompletionPending := False;
     OneKeyRerankPending := False;
@@ -174,7 +189,7 @@ begin
     FViewport := Default(TncCandidateViewport);
     FCurrentPage := 0;
     FCandidatePages := nil;
-    Inc(FCandidateRevision);
+    AdvanceCandidateRevision;
     FCompletionText := '';
     FCompletionPinyin := '';
     FCompletionSource := okcs_none;
@@ -190,7 +205,7 @@ begin
     // pages remain visible. A Tab-only refresh keeps all these fields intact.
     if (FCurrentPage <> current_page) or (previous.expanded <> FViewport.expanded) or
         (previous.first_page <> FViewport.first_page) or
-        (previous.row_count <> FViewport.row_count) then Inc(FCandidateRevision);
+        (previous.row_count <> FViewport.row_count) then AdvanceCandidateRevision;
     FCurrentPage := current_page;
 end;
 
@@ -220,12 +235,31 @@ begin
     FCandidatePages := Copy(pages, 0, Length(pages));
     for row := 0 to High(FCandidatePages) do
         FCandidatePages[row].candidates := Copy(pages[row].candidates);
+    AdvanceCandidateRevision;
+end;
+
+// The mobile candidate grid scrolls past the desktop viewport. Only rows
+// actually returned for this revision are valid targets for a screen tap.
+procedure TncEngineContext.RememberReadPages(const pages: TncCandidatePages);
+var page: TncCandidatePage;
+begin
+    for page in pages do
+    begin
+        if page.page_index >= Length(FReadPages) then
+            SetLength(FReadPages, page.page_index + 1);
+        FReadPages[page.page_index] := page;
+    end;
+end;
+
+procedure TncEngineContext.AdvanceCandidateRevision;
+begin
     Inc(FCandidateRevision);
+    FReadPages := nil;
 end;
 
 procedure TncEngineContext.SetComposition(const value: string);
 begin
-    if FComposition <> value then Inc(FCandidateRevision);
+    if FComposition <> value then AdvanceCandidateRevision;
     FComposition := value;
     if value = '' then FQuickInputExplicitEntry := False;
 end;
@@ -241,13 +275,13 @@ begin
     if Result then
     begin
         Delete(FComposition, Length(FComposition), 1);
-        Inc(FCandidateRevision);
+        AdvanceCandidateRevision;
     end;
 end;
 
 procedure TncEngineContext.SetRawInput(const value: string; const selected: Boolean);
 begin
-    if (FRawInputCandidate <> value) or (FRawInputSelected <> selected) then Inc(FCandidateRevision);
+    if (FRawInputCandidate <> value) or (FRawInputSelected <> selected) then AdvanceCandidateRevision;
     FRawInputCandidate := value;
     FRawInputSelected := selected;
 end;

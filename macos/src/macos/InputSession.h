@@ -64,11 +64,15 @@ NSRect CassotisInputModeFrameAtCaret(NSRect caret, NSSize size, NSRect visible,
 - (void)dismiss;
 @end
 
+struct CassotisCandidateChoice;
 @interface CassotisCandidatePanel : NSPanel
+@property(nonatomic, readonly) BOOL holdsCandidatesUnderPointer;
 @property(nonatomic) uint8_t completionKey;
 @property(nonatomic, copy, nullable) void (^selection)(NSInteger index);
+@property(nonatomic, copy, nullable) void (^wordSelection)(const CassotisCandidateChoice &choice);
 @property(nonatomic, copy, nullable) void (^deletion)(NSInteger index);
 - (void)showResult:(const cassotis::Result &)result client:(id)client;
+- (void)showResult:(const cassotis::Result &)result client:(id)client refreshing:(BOOL)refreshing;
 @end
 
 @interface CassotisInputSession : NSObject

@@ -55,12 +55,22 @@ CassotisCandidateColors CassotisColors(NSInteger theme, NSAppearance *appearance
         rgb(p[7]),rgb(p[8]),rgb(p[9]),rgb(p[10]),rgb(p[11]),rgb(p[12]),index>=4};
 }
 
-@interface CassotisCandidateButton : NSButton
+@interface CassotisCandidateButton : NSButton {
+@public
+    CassotisCandidateChoice choice;
+}
 @property(nonatomic, strong) NSColor *fillColor;
 @property(nonatomic, strong) NSColor *strokeColor;
 @property(nonatomic) CGFloat trailingInset;
+@property(nonatomic, copy) NSArray *candidateIdentity;
 @end
 @implementation CassotisCandidateButton
+- (BOOL)accessibilityPerformPress {
+    // The default press animates the cell and can deliver later, after its slot
+    // has moved. Dispatch the word VoiceOver actually addressed immediately.
+    if(choice.revision) return self.enabled && [self sendAction:self.action to:self.target];
+    return [super accessibilityPerformPress];
+}
 - (NSSize)intrinsicContentSize {
     NSSize text=self.attributedTitle.size;
     return NSMakeSize(ceil(text.width)+16+self.trailingInset,ceil(text.height)+8);
@@ -79,6 +89,12 @@ CassotisCandidateColors CassotisColors(NSInteger theme, NSAppearance *appearance
     [self.attributedTitle drawWithRect:text options:NSStringDrawingUsesLineFragmentOrigin|NSStringDrawingTruncatesLastVisibleLine];
 }
 @end
+
+const CassotisCandidateChoice *CassotisChoiceForButton(NSButton *button) {
+    if(![button isKindOfClass:CassotisCandidateButton.class]) return nullptr;
+    const auto &choice=((CassotisCandidateButton *)button)->choice;
+    return choice.revision?&choice:nullptr;
+}
 
 @interface CassotisCandidateRemoveButton : NSButton
 @end
@@ -195,8 +211,8 @@ static NSString *str(const std::string &s) {
 }
 static CassotisCandidateButton *candidateButton(NSString *prefix, NSString *text, NSString *comment,
     NSFont *font, NSColor *color, NSColor *muted, BOOL selected, const CassotisCandidateColors &colors,
-    BOOL hidePrefix=NO) {
-    CassotisCandidateButton *button=[[CassotisCandidateButton alloc] init];
+    BOOL hidePrefix=NO, CassotisCandidateButton *button=nil) {
+    if(!button) button=[[CassotisCandidateButton alloc] init];
     button.bordered=NO; button.focusRingType=NSFocusRingTypeNone;
     button.font=font; button.alignment=NSTextAlignmentLeft;
     NSMutableParagraphStyle *paragraph=[[NSMutableParagraphStyle alloc] init];
@@ -211,7 +227,9 @@ static CassotisCandidateButton *candidateButton(NSString *prefix, NSString *text
             NSForegroundColorAttributeName:muted,NSParagraphStyleAttributeName:paragraph}]];
     button.attributedTitle=title;
     button.toolTip=hidePrefix?[title.string substringFromIndex:prefix.length]:title.string;
-    if(selected) { button.fillColor=colors.selection; button.strokeColor=colors.selectionBorder; }
+    button.fillColor=selected?colors.selection:nil; button.strokeColor=selected?colors.selectionBorder:nil;
+    button.trailingInset=0;
+    button.needsDisplay=YES;
     button.accessibilityValue=selected?@"已选中":@"";
     return button;
 }
@@ -255,11 +273,21 @@ static NSTextField *pinyinWarning(const cassotis::Result &r, NSFont *font, NSCol
 }
 NSView *CassotisCandidateView(const cassotis::Result &r, CGFloat size, NSString *family,
     NSInteger theme, CGFloat maximumWidth, NSAppearance *appearance,
-    id target, SEL selection, SEL deletion, NSUInteger revision, uint8_t completionKey) {
+    id target, SEL selection, SEL deletion, NSUInteger revision, uint8_t completionKey, NSView *previousContent) {
     auto colors=CassotisColors(theme,appearance);
     NSFont *font=family.length?[NSFontManager.sharedFontManager fontWithFamily:family traits:0 weight:5 size:size]:nil;
     if(!font) font=[NSFont systemFontOfSize:size];
-    CassotisCandidateContent *background=[[CassotisCandidateContent alloc] init];
+    CassotisCandidateContent *background=(CassotisCandidateContent *)previousContent ?: [[CassotisCandidateContent alloc] init];
+    // A held mouse press and an accessibility press both refer to the button the
+    // user saw. Keep that control attached when a poll reorders the same input.
+    NSMutableDictionary<NSArray *,NSView *> *reusable=[NSMutableDictionary dictionary];
+    NSMutableSet<NSView *> *obsolete=[NSMutableSet setWithArray:background.subviews];
+    for(NSArray<NSView *> *row in background.rows) for(NSView *item in row) {
+        CassotisCandidateButton *button=(CassotisCandidateButton *)item.subviews.firstObject;
+        if(button.candidateIdentity) reusable[button.candidateIdentity]=item;
+    }
+    background.activeRow=nil; background.activeRowIndicator=nil;
+    background.warning=nil; background.debugLabel=nil; background.debugText=nil;
     background.appearance=[NSAppearance appearanceNamed:colors.dark?NSAppearanceNameDarkAqua:NSAppearanceNameAqua];
     background.wantsLayer=YES; background.layer.cornerRadius=8; background.layer.masksToBounds=YES;
     background.layer.backgroundColor=colors.background.CGColor;
@@ -277,7 +305,7 @@ NSView *CassotisCandidateView(const cassotis::Result &r, CGFloat size, NSString 
         NSView *active=[[NSView alloc] init]; active.wantsLayer=YES; active.layer.cornerRadius=5;
         active.layer.backgroundColor=blend(colors.background,colors.selection,0.4).CGColor;
         active.accessibilityIdentifier=@"candidate-active-row";
-        [background addSubview:active]; background.activeRow=active;
+        [background addSubview:active positioned:NSWindowBelow relativeTo:nil]; background.activeRow=active;
         NSView *indicator=[[NSView alloc] init]; indicator.wantsLayer=YES;
         indicator.layer.backgroundColor=blend(colors.selectionBorder,colors.text,0.25).CGColor;
         indicator.layer.cornerRadius=1; indicator.accessibilityIdentifier=@"candidate-active-row-indicator";
@@ -309,13 +337,25 @@ NSView *CassotisCandidateView(const cassotis::Result &r, CGFloat size, NSString 
             [NSString stringWithFormat:@"%c  ",r.selectionKeys[i]]:@"";
         NSColor *color=c.source==1?(selected?colors.selectedUser:colors.user):
             c.kind==1?(selected?colors.selectedCompound:colors.compound):(selected?colors.selectedText:colors.text);
-        CassotisCandidateButton *button=candidateButton(prefix,str(c.text),displayComment(c.comment),
-            font,color,selected?colors.selectedWeight:colors.weight,selected,colors,!active);
+        NSArray *identity=@[str(c.text),str(c.comment),@(c.source),@(c.kind)];
+        NSView *item=reusable[identity];
+        CassotisCandidateButton *button=candidateButton(prefix,identity[0],displayComment(c.comment),
+            font,color,selected?colors.selectedWeight:colors.weight,selected,colors,!active,
+            (CassotisCandidateButton *)item.subviews.firstObject);
+        button.candidateIdentity=identity;
+        if(!r.preedit.empty() && r.candidateRevision)
+            button->choice={r.candidateRevision,row.page,(int32_t)i,r.preedit,r.query,c};
+        if(item) {
+            [obsolete removeObject:item]; [reusable removeObjectForKey:identity];
+            if(item.subviews.count>1) [item.subviews[1] removeFromSuperview];
+            button.menu=nil;
+        } else {
+            item=[[NSView alloc] init]; [item addSubview:button]; [background addSubview:item];
+        }
         button.tag=tag; button.target=target; button.action=selection;
         button.accessibilityLabel=[NSString stringWithFormat:@"候选 %ld，%@",(long)i+1,str(c.text)];
         button.accessibilityIdentifier=active?[NSString stringWithFormat:@"candidate-%ld",(long)i]:
             [NSString stringWithFormat:@"candidate-page-%d-%ld",row.page,(long)i];
-        NSView *item=[[NSView alloc] init]; [item addSubview:button];
         if(c.deletable) {
             button.trailingInset=14;
             CassotisCandidateRemoveButton *remove=[[CassotisCandidateRemoveButton alloc] init];
@@ -333,10 +373,11 @@ NSView *CassotisCandidateView(const cassotis::Result &r, CGFloat size, NSString 
             }
         }
         [items addObject:item];
-        currentWidth+=button.intrinsicContentSize.width+(i?4:0); [background addSubview:item]; ++i;
+        currentWidth+=button.intrinsicContentSize.width+(i?4:0); ++i;
     }
         rowWidth=MAX(rowWidth,currentWidth); [rows addObject:items];
     }
+    for(NSView *old in obsolete) [old removeFromSuperview];
     background.rows=rows;
     NSView *footer=[[NSView alloc] init]; footer.accessibilityIdentifier=@"candidate-completion-row";
     [background addSubview:footer]; background.footer=footer;

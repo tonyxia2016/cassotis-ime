@@ -1,6 +1,7 @@
 // Runs the production input session, panel and socket client against an AppKit
 // text view. The caller supplies the socket of a disposable helper.
 #import "InputSession.h"
+#import "CandidateAppearance.h"
 #import <Carbon/Carbon.h>
 #include <algorithm>
 #include <cstdio>
@@ -69,6 +70,36 @@ static NSButton *button(NSView *view, NSString *identifier) {
     }
     return nil;
 }
+static void checkRerankedClick(BenchField *field) {
+    CassotisCandidatePanel *panel=[[CassotisCandidatePanel alloc] init];
+    __block NSInteger picked=-1;
+    panel.selection=^(NSInteger slot) { picked=slot; };
+    __block BOOL correctWord=NO;
+    panel.wordSelection=^(const CassotisCandidateChoice &choice) {
+        picked=choice.index;
+        correctWord=choice.revision==2 && choice.page==0 && choice.word.text=="县" &&
+            choice.preedit=="单xian" && choice.query=="xian";
+    };
+    cassotis::Result shown;
+    shown.preedit="单xian"; shown.query="xian"; shown.pages=1; shown.candidateRevision=1;
+    shown.candidates={{"县","xian"},{"先","xian"}};
+    [panel showResult:shown client:field];
+    NSButton *pressed=button(panel.contentView,@"candidate-0");
+    NSButton *removed=button(panel.contentView,@"candidate-1");
+    shown.candidates={{"线","xian"},{"县","xian"}};
+    shown.candidateRevision=2;
+    [panel showResult:shown client:field refreshing:YES];
+    check(pressed && pressed==button(panel.contentView,@"candidate-1"),"reranking retains the pressed word's button");
+    [removed sendAction:removed.action to:removed.target];
+    check(picked==-1,"a removed word cannot select its old slot");
+    check([pressed accessibilityPerformPress] && picked==1 && correctWord,
+          "a queued press submits the displayed word and its new verified slot");
+    picked=-1;
+    [panel showResult:shown client:field];
+    [pressed sendAction:pressed.action to:pressed.target];
+    check(picked==-1,"a new input invalidates old buttons even with identical candidates");
+    [panel orderOut:nil];
+}
 static void letters(CassotisInputSession *session, NSString *text) {
     for(NSUInteger i=0;i<text.length;++i)
         check(key(session,[text substringWithRange:NSMakeRange(i,1)]),"unhandled pinyin letter");
@@ -97,6 +128,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     BenchField *field=[[BenchField alloc] initWithFrame:window.contentView.bounds];
     field.identifier=@"scratch.one"; window.contentView=field;
     [window makeFirstResponder:field];
+    checkRerankedClick(field);
     CassotisInputSession *session=[[CassotisInputSession alloc] initWithSocketPath:expected];
     auto blank=[&] {
         [session deactivate]; field.string=@""; field.selectedRange=NSMakeRange(0,0);

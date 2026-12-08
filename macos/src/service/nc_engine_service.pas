@@ -1326,6 +1326,7 @@ var
     one_key: TncOneKeyRerankFinished;
     delivered: Boolean;
     queue_completion: Boolean;
+    previous: TncRerankedViewport;
 begin
     nc_initialize_engine_result(Result);
     if FSkipNextPoll then
@@ -1336,6 +1337,16 @@ begin
     context := FContexts.Find(context_id);
     if (context = nil) or (context.Generation <> generation_id) or
         not context.Active then Exit;
+    previous := Default(TncRerankedViewport);
+    if (FLoadedContextId = context.Id) and (Length(context.CandidatePages) > 0) then
+    begin
+        previous.generation := generation_id;
+        previous.revision := context.CandidateRevision;
+        previous.query := FEngine.get_last_lookup_key;
+        previous.preedit := FEngine.get_preedit_text;
+        previous.pages := context.CandidatePages;
+        previous.read_pages := context.ReadPages;
+    end;
     delivered := False;
     queue_completion := False;
     if context.LearnedCandidatesInvalid then
@@ -1406,6 +1417,12 @@ begin
     end;
     Result.handled := True;
     PopulateResult(context, Result);
+    if (previous.revision <> 0) and (previous.revision <> Result.candidate_revision) and
+        (previous.query = Result.query_text) and (previous.preedit = Result.preedit_text) then
+    begin
+        previous.ranked_revision := Result.candidate_revision;
+        context.BeforeRerank := previous;
+    end;
     // After PopulateResult, as ProcessKeyCore queues them: the page it settles
     // is what the Tab completion continues, and its request follows that page.
     if queue_completion then
@@ -1426,6 +1443,26 @@ var
     snapshot: TncCandidateList;
     published: Boolean;
     key_event: TncKeyEvent;
+    previous: TncRerankedViewport;
+    published_pages, read_pages: TncCandidatePages;
+    shown: TncCandidate;
+    selected_page, selected_index, p: Integer;
+
+    function FindOnPage(const number: Integer): Boolean;
+    var i: Integer; candidates: TncCandidateList;
+    begin
+        candidates := FEngine.get_candidate_page_snapshot(number);
+        NormalizeCandidates(candidates, expected_query);
+        for i := 0 to High(candidates) do
+            if (candidates[i].text = shown.text) and (candidates[i].comment = shown.comment) and
+                (candidates[i].source = shown.source) and (candidates[i].display_kind = shown.display_kind) then
+            begin
+                selected_page := number;
+                selected_index := i;
+                Exit(True);
+            end;
+        Result := False;
+    end;
 begin
     nc_initialize_engine_result(Result);
     Result.error_code := PrepareContext(context_id, generation_id, context);
@@ -1455,26 +1492,66 @@ begin
                 Exit(ProcessKey(context_id, generation_id, key_event));
             end;
         end;
+        selected_page := page_index;
+        selected_index := candidate_index;
         published := False;
-        if (revision <> 0) and (revision = context.CandidateRevision) and
-            (FEngine.get_last_lookup_key = expected_query) and
+        previous := context.BeforeRerank;
+        context.BeforeRerank := Default(TncRerankedViewport);
+        if (revision <> 0) and (FEngine.get_last_lookup_key = expected_query) and
             (candidate_index >= 0) then
-            for page in context.CandidatePages do
+        begin
+            if revision = context.CandidateRevision then
+            begin
+                published_pages := context.CandidatePages;
+                if not remove then read_pages := context.ReadPages;
+            end
+            else if (not remove) and (generation_id > 0) and (previous.generation = generation_id - 1) and
+                (previous.revision = revision) and (previous.ranked_revision = context.CandidateRevision) and
+                (previous.query = expected_query) and (previous.preedit = FEngine.get_preedit_text) then
+            begin
+                published_pages := previous.pages;
+                read_pages := previous.read_pages;
+            end;
+            if (page_index >= 0) and (page_index < Length(read_pages)) and
+                (candidate_index < Length(read_pages[page_index].candidates)) then
+            begin
+                shown := read_pages[page_index].candidates[candidate_index];
+                published := (shown.text = expected_text) and (shown.comment = expected_comment);
+            end
+            else for page in published_pages do
                 if (page.page_index = page_index) and
                     (candidate_index < Length(page.candidates)) then
-                    published := (page.candidates[candidate_index].text = expected_text) and
-                        (page.candidates[candidate_index].comment = expected_comment) and
-                        ((not remove) or page.candidates[candidate_index].deletable);
-        snapshot := FEngine.get_candidate_page_snapshot(page_index);
-        if published and (candidate_index < Length(snapshot)) and
-            (snapshot[candidate_index].text = expected_text) and
-            (snapshot[candidate_index].comment = expected_comment) and
-            FEngine.activate_candidate_page(page_index, candidate_index) then
+                begin
+                    shown := page.candidates[candidate_index];
+                    published := (shown.text = expected_text) and (shown.comment = expected_comment)
+                        and ((not remove) or shown.deletable);
+                    Break;
+                end;
+        end;
+        if published and (revision <> context.CandidateRevision) then
+        begin
+            // The poll won the race with a click. Locate the exact candidate
+            // again, including when its new rank puts it on another page.
+            published := FindOnPage(page_index);
+            if not published then
+                for p := 0 to FEngine.get_page_count - 1 do
+                    if (p <> page_index) and FindOnPage(p) then
+                    begin
+                        published := True;
+                        Break;
+                    end;
+        end;
+        if published then
+            snapshot := FEngine.get_candidate_page_snapshot(selected_page);
+        if published and (selected_index < Length(snapshot)) and
+            (snapshot[selected_index].text = expected_text) and
+            (snapshot[selected_index].comment = expected_comment) and
+            FEngine.activate_candidate_page(selected_page, selected_index) then
         begin
             if remove then
             begin
                 SyncContext(context);
-                Result.handled := RemoveCandidate(context, candidate_index);
+                Result.handled := RemoveCandidate(context, selected_index);
             end
             else
             begin
@@ -1543,6 +1620,7 @@ begin
         end;
         SetLength(pages, count);
         Result.candidate_pages := pages;
+        context.RememberReadPages(pages);
     except
         on exception_value: Exception do
         begin
