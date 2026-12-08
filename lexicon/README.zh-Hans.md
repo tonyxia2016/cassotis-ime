@@ -18,14 +18,14 @@ Cassotis IME 的词库构建与发布仓库。
 - 支持外部来源引导构建和可复现的生成词库构建流程。
 - 保持署名文件与生成产物一致。
 
-## 当前词库快照（2026-11-02 构建）
+## 当前词库快照（2026-12-08 构建）
 
 | 文件 | 变体 | 词条数 |
 |------|------|--------|
-| `data/generated/dict_clean_sc.txt` | 简体主词库 | 237,892 |
-| `data/generated/dict_clean_tc.txt` | 繁体主词库 | 238,506 |
-| `data/generated/dict_unihan_sc.txt` | 简体单字（Unihan） | 23,917 |
-| `data/generated/dict_unihan_tc.txt` | 繁体单字（Unihan） | 24,180 |
+| `data/generated/dict_clean_sc.txt` | 简体主词库 | 237,896 |
+| `data/generated/dict_clean_tc.txt` | 繁体主词库 | 238,510 |
+| `data/generated/dict_unihan_sc.txt` | 简体单字（Unihan） | 27,667 |
+| `data/generated/dict_unihan_tc.txt` | 繁体单字（Unihan） | 28,012 |
 
 繁体词库的多字词统一采用台湾用字（為、裡、著、群、吃）；单字保留异体，仍可有意输入。字形对照见 [台湾用字表](manifests/traditional_taiwan_forms.tsv)。
 

@@ -84113,8 +84113,8 @@ laoshan	laoshanlaoyu	老山老峪	597	197	0	0	1	0	0	0	1	0
 laoshan	laoshanlao	老山老	556	181	0	0	1	0	0	0	1	1
 laoshan	laoshanzixingcheguan	老山自行车馆	318	80	0	0	0	0	0	0	1	2
 laoshan	laoshanqu	崂山区	186	154	117	0	1	0	0	0	0	3
-laoshang	laoshangdanyu	老上单于	740	283	0	0	3	0	27	1	0	0
-laoshangdan	laoshangdanyu	老上单于	740	283	0	0	3	0	27	1	0	0
+laoshang	laoshangchanyu	老上单于	740	283	0	0	3	0	27	1	0	0
+laoshangchan	laoshangchanyu	老上单于	740	283	0	0	3	0	27	1	0	0
 laoshanlao	laoshanlaoyu	老山老峪	597	197	0	0	1	0	0	0	1	0
 laoshanzi	laoshanzixingcheguan	老山自行车馆	318	80	0	0	0	0	0	0	0	0
 laoshanzixing	laoshanzixingcheguan	老山自行车馆	318	80	0	0	0	0	0	0	0	0

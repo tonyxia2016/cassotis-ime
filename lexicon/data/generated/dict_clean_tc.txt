@@ -80253,7 +80253,7 @@ laosengruding	老僧入定	519
 laosha	姥鯊	198
 laoshan	老山	685
 laoshang	勞傷	359
-laoshangdanyu	老上單于	760
+laoshangchanyu	老上單于	760
 laoshanlao	老山老	556
 laoshanlaoyu	老山老峪	597
 laoshanqu	嶗山區	186
@@ -191353,8 +191353,8 @@ danxianglianbiao	單向鏈表	40	no_contains
 danxiangmima	單向密碼	40	no_contains
 danxiangniubao	蛋香牛堡	40	no_contains
 danxiangtongxin	單向通信	40	no_contains
-danxiansijunzijiu	單縣四君子酒	20	no_contains
-danxianyangroutang	單縣羊肉湯	20	no_contains
+shanxiansijunzijiu	單縣四君子酒	20	no_contains
+shanxianyangroutang	單縣羊肉湯	20	no_contains
 danxingqiaokeli	蛋形巧克力	20	no_contains
 danxingzhushi	單行註釋	40	no_contains
 danxitongyingxiang	單系統映像	20	no_contains
@@ -238504,3 +238504,7 @@ zhunma	準嗎	400	no_contains
 zuguo	租過	80	no_contains
 zuiguo	醉過	200	no_contains
 zuma	租嗎	80	no_contains
+chanyan	單閼	80	no_contains
+chanye	單閼	80	no_contains
+shanxian	單縣	350	no_contains
+shanxing	單姓	120	no_contains

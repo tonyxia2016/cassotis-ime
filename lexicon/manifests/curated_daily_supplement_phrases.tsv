@@ -26996,3 +26996,8 @@
 借书	借書	0.600	jieshu	exact_rank
 借贷	借貸	0.600	jiedai	exact_rank
 接力	接力	0.894	jieli	exact_rank
+# The county and surname read shan. The historical year name has two readings.
+单县	單縣	0.350	shanxian	exact_rank_exact_only
+单姓	單姓	0.120	shanxing	exact_rank_exact_only
+单阏	單閼	0.080	chanyan	exact_rank_exact_only
+单阏	單閼	0.080	chanye	exact_rank_exact_only

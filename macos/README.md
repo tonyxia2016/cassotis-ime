@@ -131,7 +131,9 @@ The base dictionaries are the schema-24 SQLite databases of [Cassotis Lexicon](h
 - the word lists `dict_unihan_sc.txt`, `dict_unihan_tc.txt`, `dict_clean_sc.txt` and `dict_clean_tc.txt` (`pinyin<TAB>text<TAB>weight`),
 - the tables trained from corpora in the same directory: word-transition priors, completion priors, general-text word frequencies and the short-word promotion table.
 
-The build checks each file against [data/lexicon-inputs.json](data/lexicon-inputs.json) and imports them into `dict_sc.db` and `dict_tc.db`, which go into the application bundle. The v2.6.0 dictionaries hold 261,809 simplified and 262,686 traditional reading records, single characters included. The user dictionary, the engine settings and learned data are in `~/Library/Application Support/CassotisIME/`; replacing the application never overwrites them.
+The build imports the dictionaries into `dict_sc.db` and `dict_tc.db` in the application bundle. A character is selectable under each of its dictionary readings, both on its own and when composing a word in stages. Whole words use their recorded pronunciation. The source checksums and entry counts are in [data/lexicon-inputs.json](data/lexicon-inputs.json).
+
+The user dictionary, engine settings and learned data are stored separately in `~/Library/Application Support/CassotisIME/`.
 
 ## Models and Ranking
 

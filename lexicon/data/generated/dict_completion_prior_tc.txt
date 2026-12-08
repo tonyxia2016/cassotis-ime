@@ -80607,7 +80607,7 @@ laosengruding	老僧入定	178	40	0	1	92	1	0
 laosha	姥鯊	80	0	0	0	0	0	0
 laoshan	老山	308	426	0	1	0	0	0
 laoshang	勞傷	146	59	0	1	0	0	0
-laoshangdanyu	老上單于	283	0	0	3	27	1	0
+laoshangchanyu	老上單于	283	0	0	3	27	1	0
 laoshanlao	老山老	181	0	0	1	0	0	0
 laoshanlaoyu	老山老峪	197	0	0	1	0	0	0
 laoshanqu	嶗山區	154	117	0	1	0	0	0
@@ -191094,8 +191094,8 @@ danxianglianbiao	單向鏈表	1	0	0	1	150	4	0
 danxiangmima	單向密碼	1	0	0	1	150	4	0
 danxiangniubao	蛋香牛堡	1	0	0	1	150	4	0
 danxiangtongxin	單向通信	1	0	0	1	150	4	0
-danxiansijunzijiu	單縣四君子酒	1	0	0	1	150	4	0
-danxianyangroutang	單縣羊肉湯	1	0	0	1	150	4	0
+shanxiansijunzijiu	單縣四君子酒	1	0	0	1	150	4	0
+shanxianyangroutang	單縣羊肉湯	1	0	0	1	150	4	0
 danxingqiaokeli	蛋形巧克力	1	0	0	1	150	4	0
 danxingzhushi	單行註釋	1	0	0	1	150	4	0
 danxitongyingxiang	單系統映像	1	0	0	1	150	4	0
@@ -238278,3 +238278,7 @@ zhunma	準嗎	80	0	0	0	0	0	0
 zuguo	租過	80	0	0	0	0	0	0
 zuiguo	醉過	80	0	0	0	0	0	0
 zuma	租嗎	80	0	0	0	0	0	0
+chanyan	單閼	1	0	0	1	150	4	0
+chanye	單閼	1	0	0	1	150	4	0
+shanxian	單縣	1	0	0	1	150	4	0
+shanxing	單姓	1	0	0	1	150	4	0

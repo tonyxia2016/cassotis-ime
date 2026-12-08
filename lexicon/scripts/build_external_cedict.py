@@ -800,11 +800,9 @@ SHARED_SCRIPT_VARIANT_BEHAVIOR: Dict[Tuple[str, str], Tuple[bool, bool]] = {
     ("纔", "才"): (False, True),
 }
 
-# Audited single-character reading overrides. Keep this hook available, but
-# prefer algorithmic phrase-support calibration before adding explicit entries.
-SINGLE_CHAR_READING_DROP_OVERRIDES: Set[Tuple[str, str]] = {
-    # `哦/e` exists as a marginal colloquial reading, but standalone `e` input
-    # should not surface it as a single-character candidate at all.
+# Rank 哦 primarily under o. Its literary é (吟哦) enters at the ordinary
+# secondary weight when the standalone dictionary readings are added.
+DEFERRED_SINGLE_CHAR_READINGS: Set[Tuple[str, str]] = {
     ("哦", "e"),
 }
 SINGLE_CHAR_READING_DELTA_OVERRIDES: Dict[Tuple[str, str], int] = {
@@ -849,6 +847,9 @@ SINGLE_CHAR_ADDED_READING_WEIGHT_CAP = 280
 # https://dict.revised.moe.edu.tw/dictView.jsp?ID=3142&la=0&powerMode=0
 # A zero cap inherits the source weight; standalone aliases use conservative caps.
 AUDITED_ADDITIVE_PINYIN_READINGS: Tuple[Tuple[str, str, str, int], ...] = (
+    # 單閼 also reads chán yè (https://www.zdic.net/hans/單閼).
+    ("阏", "yan", "ye", 60),
+    ("閼", "e", "ye", 60),
     ("\u90a3", "na", "nei", 60),
     ("\u90a3", "na", "nuo", 180),
     ("\u90a3\u4e2a", "nage", "neige", 0),
@@ -10785,6 +10786,65 @@ def _load_unihan_mandarin_map(payload: bytes) -> Dict[str, str]:
     return mandarin_map
 
 
+def _load_unihan_dictionary_readings(payload: bytes) -> Dict[str, Set[str]]:
+    """Modern Mandarin readings indexed by the exact character in each dictionary."""
+    indexed: Dict[str, Set[str]] = {}
+    bilingual: Dict[str, Set[str]] = {}
+    for line in _read_unihan_readings_text(payload).splitlines():
+        fields = line.split("\t")
+        if len(fields) != 3 or not fields[0].startswith("U+"):
+            continue
+        codepoint, field, value = fields
+        if field not in {"kXHC1983", "kTGHZ2013", "kSMSZD2003Readings"}:
+            continue
+        try:
+            ch = chr(int(codepoint[2:], 16))
+        except ValueError:
+            continue
+        is_bilingual = field == "kSMSZD2003Readings"
+        target = bilingual if is_bilingual else indexed
+        for entry in value.split():
+            # XHC/TGHZ prefix each reading with page references. SMSZD lists
+            # Mandarin readings before 粵 and Cantonese readings after it.
+            pinyin = entry.partition("粵")[0] if is_bilingual else entry.rsplit(":", 1)[-1]
+            for token in pinyin.split(","):
+                reading = _normalize_pinyin_token(unicodedata.normalize("NFC", token))
+                if reading:
+                    target.setdefault(ch, set()).add(reading)
+
+    # SMSZD also transcribes whole unit names (呎 yīngchǐ) and contains
+    # spellings such as liì for 六. Admit only attested Mandarin syllables.
+    syllables = {py for readings in indexed.values() for py in readings}
+    for ch, readings in bilingual.items():
+        indexed.setdefault(ch, set()).update(readings & syllables)
+    return indexed
+
+
+def _add_standalone_readings(
+    mapping: Dict[Tuple[str, str], int],
+    modern: Dict[str, Set[str]],
+    fallback: Dict[str, Set[str]],
+) -> int:
+    """Fill missing single-character choices after ranking and script filtering."""
+    primary_weights: Dict[str, int] = {}
+    syllables = {py for readings in modern.values() for py in readings}
+    for (pinyin, ch), weight in mapping.items():
+        if len(ch) == 1:
+            primary_weights[ch] = max(weight, primary_weights.get(ch, 0))
+            syllables.add(pinyin)
+
+    before = len(mapping)
+    for ch, primary_weight in primary_weights.items():
+        # For rare characters outside the modern dictionaries, retain the
+        # other Unihan readings with spellings already used for single Hanzi.
+        readings = modern.get(ch) or (fallback.get(ch, set()) & syllables)
+        # Overall character frequency is weak evidence for a new reading.
+        weight = max(1, min(SINGLE_CHAR_ADDED_READING_WEIGHT_CAP, primary_weight // 3))
+        for pinyin in readings:
+            mapping.setdefault((pinyin, ch), weight)
+    return len(mapping) - before
+
+
 def _select_unihan_output_readings(
     ch: str,
     pinyin_set: Set[str],
@@ -10803,9 +10863,8 @@ def _select_unihan_output_readings(
     if not pinyin_set:
         return []
 
-    # Only inject mainstream single-character readings into final dictionaries.
-    # Keep Mandarin / Pinlu-backed readings first; HanyuPinyin extras are used
-    # only as a last-resort fallback to preserve minimal coverage.
+    # Rank Mandarin / Pinlu-backed readings first. Standalone dictionary
+    # readings are added after script filtering and phrase ranking.
     preferred = sorted(
         [pinyin for pinyin in pinyin_set if source_rank_map.get((ch, pinyin), 0) >= UNIHAN_SOURCE_MANDARIN],
         key=reading_sort_key,
@@ -12260,7 +12319,7 @@ def _build_from_unihan_only(
                 continue
             if _cjk_len(ch) != 1 or not _is_windows_renderable_cjk_text(ch):
                 continue
-            if (ch, pinyin) in SINGLE_CHAR_READING_DROP_OVERRIDES:
+            if (ch, pinyin) in DEFERRED_SINGLE_CHAR_READINGS:
                 continue
             key = (pinyin, ch)
             if key in bucket:
@@ -13709,7 +13768,7 @@ def _adjust_single_char_reading_preferences(
         if _cjk_len(text) != 1:
             continue
 
-        if (text, pinyin) in SINGLE_CHAR_READING_DROP_OVERRIDES:
+        if (text, pinyin) in DEFERRED_SINGLE_CHAR_READINGS:
             del mapping[key]
             stats[f"{stats_prefix}_single_char_reading_removed"] += 1
             continue
@@ -27116,6 +27175,13 @@ def main() -> int:
             sc_map, tc_map, "sc_final_post",
         )
     )
+
+    if parser_name == "unihan_only":
+        modern_readings = _load_unihan_dictionary_readings(unihan_payload)
+        for variant, mapping in (("sc", sc_map), ("tc", tc_map)):
+            stats[f"{variant}_standalone_readings_added"] = _add_standalone_readings(
+                mapping, modern_readings, unihan_readings_map,
+            )
 
     # Stability preservation deliberately restores prior weights. Apply the
     # small audited relative-order rules last so they remain effective in the

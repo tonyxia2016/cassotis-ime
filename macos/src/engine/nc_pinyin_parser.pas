@@ -122,13 +122,13 @@ const
         've', 'van', 'vn', 'ue',
         'a', 'e', 'i', 'o', 'u', 'v'
     );
-    // Finals allowed when there is no explicit initial.
+    // Finals and syllabic nasals allowed without an initial.
     // Keep this conservative to avoid incorrect greedy splits like:
     // "danian" -> "dan + ian" (expected "da + nian").
-    c_finals_no_initial: array[0..12] of string = (
+    c_finals_no_initial: array[0..17] of string = (
         'ang', 'eng',
         'ai', 'an', 'ao', 'ei', 'en', 'er', 'ou',
-        'a', 'e', 'o', 'r'
+        'a', 'e', 'o', 'r', 'm', 'n', 'ng', 'hm', 'hng'
     );
 
 const
@@ -508,6 +508,9 @@ var
 
         function get_no_initial_penalty(const final_token: string; const token_start: Integer): Integer;
         begin
+            // Syllabic nasals (哼 hng, 嗯 ng) beat unmatched initials, while
+            // a vowel-bearing syllable keeps its n/ng in ordinary words.
+            if CharInSet(final_token[1], ['h', 'm', 'n']) then Exit(1000);
             // In the middle of a raw pinyin stream, no-initial syllables are often
             // artifacts of greedy over-merge (e.g. "sange" -> "sang"+"e").
             // Keep them possible, but score them lower so regular initial+final

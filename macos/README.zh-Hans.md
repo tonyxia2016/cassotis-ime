@@ -130,7 +130,9 @@ export CASSOTIS_LEXICON_ROOT="/path/to/cassotis-lexicon"
 - 词表 `dict_unihan_sc.txt`、`dict_unihan_tc.txt`、`dict_clean_sc.txt`、`dict_clean_tc.txt`（`pinyin<TAB>text<TAB>weight`）；
 - 同一目录中由语料训练的表：词间转移先验、补全先验和短词首选表。
 
-构建时按 [data/lexicon-inputs.json](data/lexicon-inputs.json) 核对每个文件，再导入 `dict_sc.db` 和 `dict_tc.db`，放进应用包。v2.6.0 词库有简体 261,809 条、繁体 262,686 条读音记录（含单字）。用户词库、引擎设置和学习数据位于 `~/Library/Application Support/CassotisIME/`，替换应用不会覆盖这些文件。
+构建时将词库导入应用包里的 `dict_sc.db` 和 `dict_tc.db`。输入单字和分段组词时，都能按词库收录的各个读音选择多音字。整词使用词条的实际读音。各源文件的校验值和词条数见 [data/lexicon-inputs.json](data/lexicon-inputs.json)。
+
+用户词库、引擎设置和学习数据单独保存在 `~/Library/Application Support/CassotisIME/`。
 
 ## 模型与排序
 

@@ -18,14 +18,14 @@ Lexicon build and release repository for Cassotis IME.
 - Supports external-source bootstrap and reproducible generated dictionary builds.
 - Keeps attribution and release policy files aligned with generated artifacts.
 
-## Current dictionary snapshot (2026-11-02 build)
+## Current dictionary snapshot (2026-12-08 build)
 
 | File | Variant | Entries |
 |------|---------|---------|
-| `data/generated/dict_clean_sc.txt` | Simplified Chinese | 237,892 |
-| `data/generated/dict_clean_tc.txt` | Traditional Chinese | 238,506 |
-| `data/generated/dict_unihan_sc.txt` | Simplified single-char (Unihan) | 23,917 |
-| `data/generated/dict_unihan_tc.txt` | Traditional single-char (Unihan) | 24,180 |
+| `data/generated/dict_clean_sc.txt` | Simplified Chinese | 237,896 |
+| `data/generated/dict_clean_tc.txt` | Traditional Chinese | 238,510 |
+| `data/generated/dict_unihan_sc.txt` | Simplified single-char (Unihan) | 27,667 |
+| `data/generated/dict_unihan_tc.txt` | Traditional single-char (Unihan) | 28,012 |
 
 The traditional dictionary writes Taiwan's character forms (為, 裡, 著, 群, 吃) in every word of two characters or more; single characters keep their variants, so that they can still be typed on purpose. See the [form list](manifests/traditional_taiwan_forms.tsv).
 

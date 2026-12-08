@@ -1016,7 +1016,7 @@ type
         procedure cache_visible_candidate_page(var candidates: TncCandidateList;
             var source_indices: TArray<Integer>; const page_size: Integer);
         procedure convert_page_to_traditional(var candidates: TncCandidateList;
-            var source_indices: TArray<Integer>);
+            var source_indices: TArray<Integer>; const page_size: Integer);
         function get_candidate_page_snapshot_raw(const page_index: Integer): TncCandidateList;
         function get_one_key_completion_raw: TncOneKeyCompletion;
         function get_display_text_raw: string;
@@ -138210,13 +138210,15 @@ end;
 // segment path), so that selecting, committing and learning see what was
 // shown. An entry that then repeats one before it goes.
 procedure TncEngine.convert_page_to_traditional(var candidates: TncCandidateList;
-    var source_indices: TArray<Integer>);
+    var source_indices: TArray<Integer>; const page_size: Integer);
 var
     idx, other, count, source: Integer;
     text, phrase: string;
-    repeated: Boolean;
+    repeated, changed_source, pool_was_current: Boolean;
 begin
     count := 0;
+    changed_source := False;
+    pool_was_current := False;
     for idx := 0 to High(candidates) do
     begin
         // A custom phrase is literal.
@@ -138230,6 +138232,9 @@ begin
             if (source >= 0) and (source < Length(m_candidates)) and
                 (m_candidates[source].text = candidates[idx].text) then
             begin
+                if not changed_source then
+                    pool_was_current := long_visible_candidate_pool_cache_is_current(page_size);
+                changed_source := True;
                 m_candidates[source].text := text;
                 if source < Length(m_candidate_segment_paths) then
                     m_candidate_segment_paths[source] :=
@@ -138252,6 +138257,10 @@ begin
     end;
     SetLength(candidates, count);
     SetLength(source_indices, count);
+    // Converting an existing source on a later page keeps the same pool.
+    // Dropping it here truncates the remaining first-syllable characters.
+    if pool_was_current then
+        m_long_visible_candidate_pool_source_signature := get_candidate_state_signature;
 end;
 
 procedure TncEngine.cache_visible_candidate_page(var candidates: TncCandidateList;
@@ -138260,7 +138269,7 @@ begin
     if Length(candidates) <> Length(source_indices) then
         raise EArgumentException.Create('Visible candidate/source count mismatch');
     if m_config.dictionary_variant = dv_traditional then
-        convert_page_to_traditional(candidates, source_indices);
+        convert_page_to_traditional(candidates, source_indices, page_size);
     m_visible_candidates_cache := Copy(candidates);
     m_visible_candidate_source_indices_cache := Copy(source_indices);
     m_visible_candidates_cache_composition_text := m_composition_text;
@@ -157455,6 +157464,16 @@ var
             syllables := get_effective_compact_pinyin_syllables(normalized_pinyin);
         end;
         expected_units := Length(syllables);
+    end;
+
+    function has_explicit_full_syllables: Boolean;
+    var
+        syllable: TncPinyinSyllable;
+    begin
+        if (Length(syllables) < 2) or (Pos('''', m_composition_text) = 0) then Exit(False);
+        for syllable in syllables do
+            if not nc_is_canonical_pinyin_syllable(syllable.text) then Exit(False);
+        Result := True;
     end;
 
     function can_use_display_trailing_prefix_fast_path: Boolean;
@@ -186005,6 +186024,9 @@ var
 
                     order_short_pool_prefix_tiers_local;
                     append_nasal_boundary_singles_local;
+                    // Keep the remaining exact characters of the first syllable
+                    // pageable after the ranked words, even for short input.
+                    append_all_first_syllable_singles_local;
                     nc_copy_candidate_page(pool_candidates_local, pool_source_indices_local,
                         0, visible_page_size, Result, visible_source_indices);
                     m_long_visible_candidate_pool_cache := Copy(
@@ -187131,6 +187153,12 @@ begin
             normalize_page_and_selection;
             note_display_phase('shortexact');
             build_current_page_result;
+        end
+        else if has_explicit_full_syllables then
+        begin
+            // An explicit boundary can discard every whole-word match. The
+            // first syllable's exact characters still start a partial commit.
+            build_current_page_result;
         end;
         Exit;
     end;
@@ -187283,8 +187311,8 @@ begin
     end;
     if not short_exact_query_mode then
     begin
-        if ((expected_units >= 4) or is_full_pinyin_key(normalized_pinyin)) and
-            (expected_units > 0) then
+        if (expected_units > 0) and ((expected_units >= 4) or
+            is_full_pinyin_key(normalized_pinyin) or has_explicit_full_syllables) then
         begin
             ensure_prefix_lookup_complete_visible;
             promote_display_supported_partial_with_same_tail_local;
