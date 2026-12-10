@@ -57,6 +57,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 @interface EngineBridge : NSObject
 + (uint64_t)footprint;
++ (uint64_t)taskEnergyNanojoules;
 + (uint64_t)footprintPeak;
 + (uint64_t)available;
 - (void)beginModelCounters;
@@ -65,6 +66,9 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)setOption:(NSString *)name value:(int32_t)value;
 // cassotis_core_interrupt: safe on any thread while the engine thread polls.
 + (void)interrupt;
++ (uint64_t)beginPoll;
++ (void)endPoll:(uint64_t)ticket;
++ (void)interruptPoll:(uint64_t)ticket;
 // Applies the keyboard's memory policy, then any cache=/sqlite=/mmap=/ondemand=/
 // prewarm= overrides from a run's options; lm=0 opens the engine without the
 // character LM, defer=0 ranks with it inside every key instead of on the next

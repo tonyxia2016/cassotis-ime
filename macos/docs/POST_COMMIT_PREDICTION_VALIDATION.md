@@ -22,6 +22,8 @@
 
 ## 写入与兼容
 
+2026-12-10 复验了 Chrome 的网页文本框、可编辑段落和 VS Code 的 Electron 窗口。Chromium 代理有时把文档长度报为零，且在网页改写或切换输入框后继续返回原文。遇到这种情况，macOS 输入法收起上屏后的联想，回车交给当前编辑框处理。组字中的候选、Tab 和自行接打仍可用。标准 AppKit 客户端核对正文时，还会校验此次读取对应的选择序号，避免上一次选词的迟到回复打断连续联想。[M2 宿主实测](APPLE_MODEL_PERFORMANCE_RESULTS.md#宿主正文与联想)
+
 | 用例 | 观测 |
 |---|---|
 | macOS AppKit | 在真实 `NSTextView`、候选窗和 socket 会话中验证三轮续选、↓ 加回车、忽略后自行输入、数字直选、列表边界、被动按键、Esc、非空选区、光标移动、替换、不可读文档与失焦。在长段落中间插入“努力学习”时，两侧的 emoji 和原文均保留。光标右侧被等长替换后，旧候选失效。 |
@@ -168,3 +170,5 @@ ios/scripts/device_keyboard.sh swiftui prediction_host_retype 'mode=type learnin
 ```
 
 在这些命令中把 `hostedit` 设为 `web-replace`、`web-trailing`、`web-busy`、`web-busystart` 或 `web-earlybusy` 可复测网页改写及延迟回报。取 `web-chain`、`web-manual`、`web-retype` 时，分别沿用上面三个宿主命令的按键序列。
+
+WKWebView 可以单独记住网页上次使用的键盘。若网页中一直留着 `@@run …@@`，点到测试文本框末尾，通过系统地球键菜单选择“言泉，中文”。回放开始后由网页自行报告点选前后的正文与选区。可在 Mac 上用已启用 UI 自动化的真机通过 XCUITest 完成相同点按。

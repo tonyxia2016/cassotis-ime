@@ -37,7 +37,7 @@ type
         procedure AcceptClient;
         function AllocateInternalContextId: QWord;
         function ProcessClient(const client: TObject): Boolean;
-        procedure BeginPoll(const client: TObject);
+        function BeginPoll(const client: TObject; context: QWord): QWord;
     public
         constructor Create(const socket_path: string;
             const engine: TncEngineService; const parent_pid: LongInt = 0);
@@ -101,7 +101,7 @@ type
         property Dispatcher: TncIpcDispatcher read FDispatcher;
         { Whether what was read but not yet served begins with a letter or a
           backspace (FrameIsEditingKey). }
-        function BufferedEditingKey: Boolean;
+        function BufferedEditingKey(out context: QWord): Boolean;
     end;
 
     { While a poll reruns a key's candidates with the character LM
@@ -117,13 +117,15 @@ type
         FLock: TRTLCriticalSection;
         FWake: PRTLEvent;
         FSockets: array of LongInt;
-        FWatching: LongInt;
+        FWatching: Int64;
+        FOwnerFd: LongInt;
+        FContext: QWord;
     protected
         procedure Execute; override;
     public
         constructor Create(const engine: TncEngineService);
         destructor Destroy; override;
-        procedure Watch(const sockets: array of LongInt);
+        procedure Watch(const sockets: array of LongInt; owner_fd: LongInt; context, ticket: QWord);
         procedure Unwatch;
     end;
 
@@ -139,7 +141,7 @@ end;
 
 { Whether bytes begin with a whole key frame for a pinyin letter or a backspace:
   a key that edits the composition and so makes a running candidate pass stale. }
-function FrameIsEditingKey(const bytes: TBytes; const count: SizeInt): Boolean;
+function FrameIsEditingKey(const bytes: TBytes; const count: SizeInt; out context: QWord): Boolean;
 var
     frame: TBytes;
     envelope: TncIpcEnvelope;
@@ -158,6 +160,7 @@ begin
         key_event.is_release or
         (key_event.modifiers * [km_shift, km_control, km_alt, km_super] <> []) then
         Exit;
+    context := envelope.context_id;
     if key_event.special_key = sk_backspace then
         Exit(True);
     if (key_event.special_key <> sk_none) or (Length(key_event.text) <> 1) then
@@ -178,7 +181,7 @@ end;
 destructor TncPollWatcher.Destroy;
 begin
     Terminate;
-    InterlockedExchange(FWatching, 0);
+    InterlockedExchange64(FWatching, 0);
     RTLEventSetEvent(FWake);
     WaitFor;
     RTLEventDestroy(FWake);
@@ -186,7 +189,7 @@ begin
     inherited Destroy;
 end;
 
-procedure TncPollWatcher.Watch(const sockets: array of LongInt);
+procedure TncPollWatcher.Watch(const sockets: array of LongInt; owner_fd: LongInt; context, ticket: QWord);
 var
     index: Integer;
 begin
@@ -194,14 +197,16 @@ begin
     SetLength(FSockets, Length(sockets));
     for index := 0 to High(sockets) do
         FSockets[index] := sockets[index];
+    FOwnerFd := owner_fd;
+    FContext := context;
+    InterlockedExchange64(FWatching, ticket);
     LeaveCriticalSection(FLock);
-    InterlockedExchange(FWatching, 1);
     RTLEventSetEvent(FWake);
 end;
 
 procedure TncPollWatcher.Unwatch;
 begin
-    InterlockedExchange(FWatching, 0);
+    InterlockedExchange64(FWatching, 0);
 end;
 
 procedure TncPollWatcher.Execute;
@@ -211,6 +216,9 @@ var
     index: Integer;
     received: ssize_t;
     arriving: Boolean;
+    ticket: Int64;
+    owner_fd: LongInt;
+    context, arriving_context: QWord;
 begin
     SetLength(peeked, 4096);
     while not Terminated do
@@ -219,6 +227,9 @@ begin
         if Terminated then
             Break;
         EnterCriticalSection(FLock);
+        ticket := InterlockedCompareExchange64(FWatching, 0, 0);
+        owner_fd := FOwnerFd;
+        context := FContext;
         SetLength(fds, Length(FSockets));
         for index := 0 to High(FSockets) do
         begin
@@ -226,7 +237,7 @@ begin
             fds[index].events := POLLIN;
         end;
         LeaveCriticalSection(FLock);
-        while (InterlockedCompareExchange(FWatching, 0, 0) = 1) and not Terminated do
+        while (ticket <> 0) and (InterlockedCompareExchange64(FWatching, 0, 0) = ticket) and not Terminated do
         begin
             if Length(fds) = 0 then
             begin
@@ -254,10 +265,10 @@ begin
                     arriving := True;  // the rest of the frame is on its way
                     Continue;
                 end;
-                if FrameIsEditingKey(peeked, received) then
+                if FrameIsEditingKey(peeked, received, arriving_context) then
                 begin
-                    FEngine.InterruptCharLmPass;
-                    InterlockedExchange(FWatching, 0);
+                    FEngine.InterruptPoll(ticket, (fds[index].fd <> owner_fd) or (arriving_context <> context));
+                    InterlockedCompareExchange64(FWatching, 0, ticket);
                     Break;
                 end;
                 fds[index].fd := -1;  // a commit or anything else waits for the pass
@@ -268,9 +279,9 @@ begin
     end;
 end;
 
-function TncUnixClientConnection.BufferedEditingKey: Boolean;
+function TncUnixClientConnection.BufferedEditingKey(out context: QWord): Boolean;
 begin
-    Result := FrameIsEditingKey(FInputBuffer, Length(FInputBuffer));
+    Result := FrameIsEditingKey(FInputBuffer, Length(FInputBuffer), context);
 end;
 
 function ResponseSucceeded(const response: TncIpcEnvelope): Boolean;
@@ -621,6 +632,7 @@ end;
 
 function TncUnixSocketServer.ProcessClient(const client: TObject): Boolean;
 var
+    poll_ticket: QWord;
     connection: TncUnixClientConnection;
     request_frame: TBytes;
     response_frame: TBytes;
@@ -669,11 +681,17 @@ begin
                 end;
         end;
 
+        poll_ticket := 0;
         if request.message_type = imt_poll_result then
-            BeginPoll(connection);
-        connection.Dispatcher.DispatchRequest(request, response);
-        if (request.message_type = imt_poll_result) and (FPollWatcher <> nil) then
-            TncPollWatcher(FPollWatcher).Unwatch;
+            poll_ticket := BeginPoll(connection, external_context_id);
+        try
+            connection.Dispatcher.DispatchRequest(request, response);
+        finally
+            if poll_ticket <> 0 then begin
+                TncPollWatcher(FPollWatcher).Unwatch;
+                FEngine.EndPoll(poll_ticket);
+            end;
+        end;
         if mapping_created and (not ResponseSucceeded(response)) then
             connection.DestroyMappedContext(external_context_id)
         else if (request.message_type = imt_destroy_context) and
@@ -694,23 +712,24 @@ begin
     Result := True;
 end;
 
-procedure TncUnixSocketServer.BeginPoll(const client: TObject);
+function TncUnixSocketServer.BeginPoll(const client: TObject; context: QWord): QWord;
 var
     sockets: array of LongInt;
     index: Integer;
+    arriving_context: QWord;
 begin
-    if FPollWatcher = nil then
-        Exit;
+    if FPollWatcher = nil then Exit(0);
+    Result := FEngine.RegisterPoll;
     // A letter already read behind this poll would make its pass stale: skip it.
-    if TncUnixClientConnection(client).BufferedEditingKey then
+    if TncUnixClientConnection(client).BufferedEditingKey(arriving_context) then
     begin
-        FEngine.SkipNextPoll;
+        FEngine.InterruptPoll(Result, arriving_context <> context);
         Exit;
     end;
     SetLength(sockets, FClients.Count);
     for index := 0 to FClients.Count - 1 do
         sockets[index] := TncUnixClientConnection(FClients[index]).SocketHandle;
-    TncPollWatcher(FPollWatcher).Watch(sockets);
+    TncPollWatcher(FPollWatcher).Watch(sockets, TncUnixClientConnection(client).SocketHandle, context, Result);
 end;
 
 procedure TncUnixSocketServer.Run;

@@ -13,14 +13,34 @@ if len(sys.argv) >= 4:
     def require(condition, message):
         if not condition:
             sys.exit(f"{label}: {message}")
-    if mode in ("type", "batch"):
+    if "hostedit" in options:
+        # The selected device's test host writes its own observation before the
+        # keyboard can insert a run report. Both counters are required.
+        require(j.get("host_edit") == options["hostedit"], "unexpected host observation")
+        for name in ("before_tap", "after_tap"):
+            body = j.get(name)
+            if options["hostedit"].startswith("web-"):
+                require(isinstance(body, str), f"missing web text in {name}")
+            else:
+                require(isinstance(body, list) and len(body) == 2 and all(isinstance(s, str) for s in body),
+                        f"missing native field texts in {name}")
+        for name in ("unexpected_writes", "unexpected_selection_changes"):
+            require(type(j.get(name)) is int and j[name] == 0, f"invalid host result for {name}")
+    elif mode in ("type", "batch"):
         require(r.get("label") == label, "unexpected or missing run label")
         require(bool(j.get("device")), "missing device product type")
         if len(sys.argv) >= 5:
             require(j["device"] == sys.argv[4], "report came from a different device")
         require(not r.get("error"), str(r.get("error")))
         if options.get("lm", "1") != "0":
-            require(r.get("model_state") == int(options.get("expect_model", 1)), "model was not ready")
+            expected_model = int(options.get("expect_model", 1))
+            def check_model(when, state_key, error_key):
+                state = r.get(state_key)
+                detail = r.get(error_key) or ("still loading" if state == 0 else "no error detail recorded")
+                require(state == expected_model, f"model {when} was {state}, expected {expected_model} ({detail})")
+            if mode == "type" and r.get("measurement_version", 0) >= 2:
+                check_model("before first key", "model_state_at_first_key", "model_error_at_first_key")
+            check_model("at final check" if mode == "type" else "before replay", "model_state", "model_error")
         if mode == "type":
             require("document" in r and r.get("cycles", 0) >= int(options.get("cycles", 1)), "unfinished typing run")
             require(r.get("mismatches") == 0, "host text mismatch")
@@ -36,8 +56,6 @@ if len(sys.argv) >= 4:
                     require(r.get("release_ms", {}).get("count") == r["cycles"] * letters, "missing letter releases")
                 require(r["dispatched_tokens"] == r["cycles"] * r["keys"], "incomplete token count")
                 require(r["ready_to_last_host_check_s"] >= float(options.get("soak", 0)), "short measured soak")
-                if options.get("lm", "1") != "0":
-                    require(r["model_state_at_first_key"] == int(options.get("expect_model", 1)), "model was not ready at first key")
         else:
             require(r.get("keys", 0) > 0 and r.get("sentences", 0) > 0, "empty batch")
             require(r.get("error") == "", "missing replay status or failed batch")

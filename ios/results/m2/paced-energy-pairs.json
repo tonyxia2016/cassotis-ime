@@ -1,0 +1,271 @@
+{
+  "ios": "27.2.1",
+  "pace_ms": 40,
+  "workload": "ios/bench/corpus.tsv",
+  "process": "CassotisKeyboardSwiftUI",
+  "counter": "TASK_POWER_INFO_V2.task_energy",
+  "unit": "nJ",
+  "foreground_cancellation": false,
+  "devices": {
+    "iPhone 12 Pro Max": {
+      "keys_per_run": 101,
+      "pairs": [
+        {
+          "round": 1,
+          "order": [
+            "off",
+            "background"
+          ],
+          "off": {
+            "process_energy_nj": 7427349945,
+            "elapsed_s": 6.5,
+            "sentences": 4,
+            "first_hits": 2,
+            "ui_p95_ms": 58.52,
+            "ui_p99_ms": 66.05,
+            "peak_mib": 46.0
+          },
+          "background": {
+            "process_energy_nj": 7251532834,
+            "elapsed_s": 6.4,
+            "sentences": 4,
+            "first_hits": 2,
+            "ui_p95_ms": 56.51,
+            "ui_p99_ms": 65.36,
+            "peak_mib": 46.2
+          }
+        },
+        {
+          "round": 2,
+          "order": [
+            "background",
+            "off"
+          ],
+          "off": {
+            "process_energy_nj": 7275594024,
+            "elapsed_s": 6.4,
+            "sentences": 4,
+            "first_hits": 2,
+            "ui_p95_ms": 58.13,
+            "ui_p99_ms": 65.8,
+            "peak_mib": 46.0
+          },
+          "background": {
+            "process_energy_nj": 7253480927,
+            "elapsed_s": 6.4,
+            "sentences": 4,
+            "first_hits": 2,
+            "ui_p95_ms": 57.55,
+            "ui_p99_ms": 65.42,
+            "peak_mib": 46.2
+          }
+        },
+        {
+          "round": 3,
+          "order": [
+            "off",
+            "background"
+          ],
+          "off": {
+            "process_energy_nj": 7226964367,
+            "elapsed_s": 6.4,
+            "sentences": 4,
+            "first_hits": 2,
+            "ui_p95_ms": 57.53,
+            "ui_p99_ms": 65.59,
+            "peak_mib": 46.0
+          },
+          "background": {
+            "process_energy_nj": 7221652650,
+            "elapsed_s": 6.4,
+            "sentences": 4,
+            "first_hits": 2,
+            "ui_p95_ms": 57.19,
+            "ui_p99_ms": 66.25,
+            "peak_mib": 46.2
+          }
+        },
+        {
+          "round": 4,
+          "order": [
+            "background",
+            "off"
+          ],
+          "off": {
+            "process_energy_nj": 7344422328,
+            "elapsed_s": 6.3,
+            "sentences": 4,
+            "first_hits": 2,
+            "ui_p95_ms": 57.57,
+            "ui_p99_ms": 63.12,
+            "peak_mib": 46.0
+          },
+          "background": {
+            "process_energy_nj": 7220456498,
+            "elapsed_s": 6.4,
+            "sentences": 4,
+            "first_hits": 2,
+            "ui_p95_ms": 56.8,
+            "ui_p99_ms": 63.89,
+            "peak_mib": 46.2
+          }
+        },
+        {
+          "round": 5,
+          "order": [
+            "off",
+            "background"
+          ],
+          "off": {
+            "process_energy_nj": 7283319409,
+            "elapsed_s": 6.4,
+            "sentences": 4,
+            "first_hits": 2,
+            "ui_p95_ms": 57.2,
+            "ui_p99_ms": 66.0,
+            "peak_mib": 46.1
+          },
+          "background": {
+            "process_energy_nj": 7244941374,
+            "elapsed_s": 6.4,
+            "sentences": 4,
+            "first_hits": 2,
+            "ui_p95_ms": 57.11,
+            "ui_p99_ms": 65.89,
+            "peak_mib": 46.1
+          }
+        }
+      ]
+    },
+    "iPhone 18 Pro Max": {
+      "keys_per_run": 302,
+      "pairs": [
+        {
+          "round": 1,
+          "order": [
+            "off",
+            "background"
+          ],
+          "off": {
+            "process_energy_nj": 12823881496,
+            "elapsed_s": 17.1,
+            "sentences": 12,
+            "first_hits": 7,
+            "ui_p95_ms": 37.35,
+            "ui_p99_ms": 45.11,
+            "peak_mib": 51.0
+          },
+          "background": {
+            "process_energy_nj": 12396317015,
+            "elapsed_s": 17.2,
+            "sentences": 12,
+            "first_hits": 7,
+            "ui_p95_ms": 38.27,
+            "ui_p99_ms": 46.91,
+            "peak_mib": 51.7
+          }
+        },
+        {
+          "round": 2,
+          "order": [
+            "background",
+            "off"
+          ],
+          "off": {
+            "process_energy_nj": 12147256588,
+            "elapsed_s": 17.3,
+            "sentences": 12,
+            "first_hits": 7,
+            "ui_p95_ms": 39.91,
+            "ui_p99_ms": 49.24,
+            "peak_mib": 51.7
+          },
+          "background": {
+            "process_energy_nj": 12017642947,
+            "elapsed_s": 17.2,
+            "sentences": 12,
+            "first_hits": 7,
+            "ui_p95_ms": 37.71,
+            "ui_p99_ms": 48.92,
+            "peak_mib": 51.8
+          }
+        },
+        {
+          "round": 3,
+          "order": [
+            "off",
+            "background"
+          ],
+          "off": {
+            "process_energy_nj": 12352382964,
+            "elapsed_s": 17.2,
+            "sentences": 12,
+            "first_hits": 7,
+            "ui_p95_ms": 37.77,
+            "ui_p99_ms": 48.5,
+            "peak_mib": 51.8
+          },
+          "background": {
+            "process_energy_nj": 12269591599,
+            "elapsed_s": 17.1,
+            "sentences": 12,
+            "first_hits": 7,
+            "ui_p95_ms": 37.61,
+            "ui_p99_ms": 48.94,
+            "peak_mib": 51.6
+          }
+        },
+        {
+          "round": 4,
+          "order": [
+            "background",
+            "off"
+          ],
+          "off": {
+            "process_energy_nj": 12072963911,
+            "elapsed_s": 17.4,
+            "sentences": 12,
+            "first_hits": 7,
+            "ui_p95_ms": 41.34,
+            "ui_p99_ms": 54.6,
+            "peak_mib": 51.5
+          },
+          "background": {
+            "process_energy_nj": 12241069220,
+            "elapsed_s": 17.3,
+            "sentences": 12,
+            "first_hits": 7,
+            "ui_p95_ms": 40.7,
+            "ui_p99_ms": 48.13,
+            "peak_mib": 51.8
+          }
+        },
+        {
+          "round": 5,
+          "order": [
+            "off",
+            "background"
+          ],
+          "off": {
+            "process_energy_nj": 12293089330,
+            "elapsed_s": 17.0,
+            "sentences": 12,
+            "first_hits": 7,
+            "ui_p95_ms": 37.16,
+            "ui_p99_ms": 52.55,
+            "peak_mib": 51.4
+          },
+          "background": {
+            "process_energy_nj": 12055440937,
+            "elapsed_s": 17.2,
+            "sentences": 12,
+            "first_hits": 7,
+            "ui_p95_ms": 37.36,
+            "ui_p99_ms": 43.92,
+            "peak_mib": 52.0
+          }
+        }
+      ]
+    }
+  }
+}

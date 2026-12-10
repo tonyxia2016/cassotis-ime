@@ -23,6 +23,9 @@ function cassotis_core_cache_census(buffer: PAnsiChar; capacity: Cardinal): Card
 function cassotis_core_model_state(timeout_ms: LongInt): LongInt; cdecl;
 function cassotis_core_parse_phrases(json: PAnsiChar; json_length: Cardinal;
     output: PByte; capacity: Cardinal): LongInt; cdecl;
+function cassotis_core_begin_poll: QWord; cdecl;
+procedure cassotis_core_end_poll(ticket: QWord); cdecl;
+function cassotis_core_interrupt_poll(ticket: QWord): LongInt; cdecl;
 procedure cassotis_core_interrupt; cdecl;
 function cassotis_core_try_interrupt: LongInt; cdecl;
 
@@ -30,7 +33,7 @@ implementation
 
 uses
     SysUtils,
-    nc_types,
+    nc_types, nc_lm_work,
     nc_custom_phrases,
     nc_cache_policy,
     nc_runtime_paths,
@@ -201,6 +204,10 @@ begin
         g_sqlite_mmap_mib := value
     else if key = 'query_path_on_demand' then
         g_query_path_on_demand := value <> 0
+    else if key = 'lm_cancel_background' then
+        nc_lm_cancel_background := value <> 0
+    else if key = 'lm_cancel_foreground' then
+        nc_lm_cancel_foreground := value <> 0
     else if key = 'tab_early_stop' then
         g_tab_early_stop := value <> 0
     else if key = 'deterministic_search' then
@@ -338,6 +345,34 @@ begin
             Result := c_err_exception;
         end;
     end;
+end;
+
+function cassotis_core_begin_poll: QWord; cdecl;
+begin
+    Result := 0;
+    EnterCriticalSection(g_interrupt_lock);
+    try
+        try
+            if g_interrupt_target <> nil then Result := g_interrupt_target.RegisterPoll;
+        except Result := 0; end;
+    finally LeaveCriticalSection(g_interrupt_lock); end;
+end;
+
+procedure cassotis_core_end_poll(ticket: QWord); cdecl;
+begin
+    EnterCriticalSection(g_interrupt_lock);
+    try
+        if g_interrupt_target <> nil then g_interrupt_target.EndPoll(ticket);
+    finally LeaveCriticalSection(g_interrupt_lock); end;
+end;
+
+function cassotis_core_interrupt_poll(ticket: QWord): LongInt; cdecl;
+begin
+    Result := 0;
+    EnterCriticalSection(g_interrupt_lock);
+    try
+        if g_interrupt_target <> nil then Result := Ord(g_interrupt_target.InterruptPoll(ticket, False));
+    finally LeaveCriticalSection(g_interrupt_lock); end;
 end;
 
 function cassotis_core_try_interrupt: LongInt; cdecl;

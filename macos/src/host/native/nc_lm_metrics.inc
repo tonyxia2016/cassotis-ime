@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstdarg>
 #include <unistd.h>
+#include <time.h>
 
 namespace {
 // Pascal and native workers share stderr. Each trace record uses a single
@@ -65,6 +66,14 @@ inline LmClock::time_point lmStart() { return lmCurrent ? LmClock::now() : LmClo
 inline void lmElapsed(int metric, LmClock::time_point start) {
     if (lmCurrent) lmCount(metric, std::chrono::duration_cast<std::chrono::nanoseconds>(LmClock::now() - start).count());
 }
+// CLOCK_UPTIME_RAW shares the mach_absolute_time origin of the Pascal trace.
+inline uint64_t lmTraceTime() { return lmLogMetrics ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0; }
+inline void lmInterval(const char* name, uint64_t start, int64_t rows) {
+    if (!lmLogMetrics) return;
+    lmWrite("lm_interval_v1 task=%llu kind=%llu event=%s begin_ns=%llu end_ns=%llu rows=%lld\n",
+        lmTraceId[6], lmTraceId[5], name, start, lmTraceTime(), rows);
+}
+
 }
 extern "C" CASSOTIS_EXPORT void nc_lm_trace_id_v1(const uint64_t* id) { std::copy_n(id, lmTraceId.size(), lmTraceId.begin()); }
 extern "C" CASSOTIS_EXPORT void nc_lm_measure_v1(int enabled) { lmMeasuring.store(enabled || lmLogMetrics); }

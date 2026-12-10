@@ -19,6 +19,17 @@
 #endif
 
 namespace cassotis {
+uint64_t taskEnergyNanojoules() {
+#if defined(__arm64__)
+    task_power_info_v2_data_t info{};
+    mach_msg_type_number_t count = TASK_POWER_INFO_V2_COUNT;
+    if (task_info(mach_task_self(), TASK_POWER_INFO_V2, reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS
+        && count >= TASK_POWER_INFO_V2_COUNT_OLD)
+        return info.task_energy;
+#endif
+    return 0;
+}
+
 MemorySnapshot memorySnapshot() {
     MemorySnapshot s;
     task_vm_info_data_t info{};
@@ -104,6 +115,7 @@ ReplayResult replay(EngineClient &client, const std::vector<Sentence> &corpus,
     if (options.onKey) uiLatency.reserve(options.maxKeys + 64);
     std::FILE *digests = options.digestPath.empty() ? nullptr : std::fopen(options.digestPath.c_str(), "w");
     const auto metricsBefore = beginModelMeasurement();
+    const auto energyBefore = taskEnergyNanojoules();
     const auto began = clock::now();
     auto seconds = [&] { return std::chrono::duration<double>(clock::now() - began).count(); };
     bool stop = corpus.empty();
@@ -215,6 +227,8 @@ ReplayResult replay(EngineClient &client, const std::vector<Sentence> &corpus,
     if (digests) std::fclose(digests);
     if (census) std::fclose(census);
     out.seconds = seconds();
+    const auto energyAfter = taskEnergyNanojoules();
+    if (energyBefore && energyAfter >= energyBefore) out.energyNanojoules = energyAfter - energyBefore;
     out.modelMetrics = endModelMeasurement(metricsBefore);
     out.end = memorySnapshot();
     if (!latency.empty()) {
@@ -269,6 +283,7 @@ std::string toJSON(const ReplayResult &r, const std::string &label, const Memory
         r.modelState, r.modelSeconds, r.polls, r.pollsApplied, r.pollsInterrupted, r.pollsInterrupted, r.pollsHitPass, r.pollsDiscarded, r.pollP50, r.pollP95,
         r.pollWorst, r.digest);
     o << line;
+    if (r.energyNanojoules) o << "  \"process_energy_nj\": " << r.energyNanojoules << ",\n";
     o << "  \"model_metrics_v1\": " << (r.modelMetrics.empty() ? "null" : r.modelMetrics) << ",\n";
     o << "  \"error\": \"" << escaped(r.error) << "\",\n  \"samples\": [";
     for (size_t i = 0; i < r.samples.size(); ++i) {

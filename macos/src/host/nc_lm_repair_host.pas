@@ -18,7 +18,7 @@ unit nc_lm_repair_host;
 interface
 
 uses
-    SysUtils, Classes, SyncObjs, Dynlibs, Generics.Collections, nc_engine_intf;
+    SysUtils, Classes, SyncObjs, Dynlibs, Generics.Collections, nc_engine_intf, nc_lm_work;
 
 type
     TncLmRepairHost = class(TInterfacedObject, IncLongLocalRepair, IncLongLocalCorrector,
@@ -38,6 +38,7 @@ type
     private
         m_directory, m_error: string;
         m_module: TLibHandle;
+        m_bind_cancel: TncBindCancel;
         m_handle: Pointer;
         m_correct: TCorrect;
         // Optional (an older bridge lacks it): the correction that also scores candidates.
@@ -223,6 +224,7 @@ begin
         // Checks the vocabulary, the readings and the model, then opens it.
         m_handle := nc_lm_open_model(folder, files, ['char_lm_vocab.bin', 'pinyin_readings.json'],
             nc_shared_lm_threads, m_module, runtime);
+        m_bind_cancel := TncBindCancel(nc_lm_symbol(m_module, 'nc_lm_bind_cancel_v1'));
         m_destroy := TDestroyModel(nc_lm_symbol(m_module, 'nc_lm_destroy'));
         m_correct := TCorrect(nc_lm_symbol(m_module, 'nc_lm_correct'));
         m_correct_with := TCorrectWith(nc_lm_symbol(m_module, 'nc_lm_correct_with'));
@@ -374,6 +376,7 @@ function TncLmRepairHost.correct(const query_text, draft_text, preceding_text: s
     const keep: Integer; const floor: Single; out corrected_text, aligned_pinyin: string;
     out gain: Single; out candidate_gains: TArray<Single>): Integer;
 var
+    previous_flag: PLongInt;
     syllables: TArray<string>;
     homophones: TArray<Cardinal>;
     allowed: TArray<Cardinal>;
@@ -440,8 +443,12 @@ begin
     offsets[Length(syllables)] := Length(allowed);
     context := context + code_point_text(m_draft) + draft_text + code_point_text(m_sep);
     if nc_lm_tracing then nc_lm_trace_native(m_module);
+    if nc_lm_cancelled then Exit(0);
     m_run_lock.Acquire;
+    previous_flag := nil;
     try
+        if Assigned(m_bind_cancel) and (nc_lm_flag <> nil) then previous_flag := m_bind_cancel(nc_lm_flag);
+        if nc_lm_cancelled then Exit(0);
         if (Length(candidates) > 0) and (keep > 0) and Assigned(m_correct_with) then
         begin
             SetLength(texts, Length(candidates));
@@ -456,8 +463,10 @@ begin
                 @offsets[0], width, @buffer[0], Length(buffer), @gain, 0,
                 @error_text[0], Length(error_text));
     finally
+        if Assigned(m_bind_cancel) and (nc_lm_flag <> nil) then m_bind_cancel(previous_flag);
         m_run_lock.Release;
     end;
+    if (Result = -2) or nc_lm_cancelled then Exit(0);
     if Result <> 1 then
     begin
         if Result <> 0 then Result := -1;

@@ -26,7 +26,7 @@ if [[ "${1:-}" == --system ]]; then
 </dict></plist>
 PLIST
     xcrun clang++ -std=c++20 -O2 -fobjc-arc -Wno-deprecated-declarations \
-        -framework AppKit -framework Carbon -framework CoreGraphics \
+        -framework AppKit -framework Carbon -framework CoreGraphics -framework ApplicationServices \
         "$root/tools/bench/prediction_system_appkit.mm" -o "$bundle/Contents/MacOS/TextFixture"
     codesign --sign - "$bundle"
     "$bundle/Contents/MacOS/TextFixture"

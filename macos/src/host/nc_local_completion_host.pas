@@ -7,7 +7,7 @@ unit nc_local_completion_host;
 // Tab continuation uses the same character LM as selection and correction.
 // Results return through the service's context/generation checked polling path.
 interface
-uses SysUtils, Classes, SyncObjs, nc_platform_compat, nc_engine_intf, nc_char_lm, nc_types, nc_lm_trace;
+uses SysUtils, Classes, SyncObjs, nc_platform_compat, nc_engine_intf, nc_char_lm, nc_types, nc_lm_trace, nc_lm_work;
 
 const c_nc_local_completion_result_timeout_ms = 80;
 type
@@ -18,6 +18,7 @@ type
         dictionary_variant: TncDictionaryVariant;
         context_id, context_instance_id, generation_id: QWord;
         trace: TncLmTraceId;
+        job: IncLmJob;
         request: TncLongNeuralCompletionRequest;
     end;
     TncLocalCompletionFinished = record
@@ -37,23 +38,20 @@ type
         FLock: TCriticalSection;
         FWakeup: TEvent;
         FWorker: TncLocalCompletionWorker;
-        FPendingTask: TncLocalCompletionTask;
-        FHasPendingTask: Boolean;
-        FFinished: TncLocalCompletionFinished;
-        FHasFinished: Boolean;
+        FMailbox: TncLmMailbox<TncLocalCompletionTask,TncLocalCompletionFinished>;
         FResultTimeoutMs: QWord;
         FCharLm: IncCharLm;
-        function PopTask(out task: TncLocalCompletionTask): Boolean;
         function RunTask(const task: TncLocalCompletionTask;
             out completion_result: TncLongNeuralCompletionResult): Boolean;
-        procedure StoreFinished(const task: TncLocalCompletionTask;
-            const accepted: Boolean; const completion_result: TncLongNeuralCompletionResult);
+        procedure ExecuteTask(const task: TncLocalCompletionTask);
         procedure WorkerExecute;
     public
         constructor Create(const result_timeout_ms: QWord = c_nc_local_completion_result_timeout_ms);
         destructor Destroy; override;
         function Enqueue(const task: TncLocalCompletionTask): Boolean;
-        function TryPopFinishedFor(const context_id: QWord; out finished: TncLocalCompletionFinished): Boolean;
+        function TryPopFinishedFor(instance, sequence: QWord; out finished: TncLocalCompletionFinished; out outcome: TncLmOutcome): Boolean;
+        procedure Invalidate(instance: QWord);
+        procedure Clear;
         procedure SetCharLm(const model: IncCharLm);
         function Ready: Boolean;
     end;
@@ -88,16 +86,20 @@ constructor TncLocalCompletionHost.Create(const result_timeout_ms: QWord);
 begin
     inherited Create;
     FLock := TCriticalSection.Create;
+    FMailbox := TncLmMailbox<TncLocalCompletionTask,TncLocalCompletionFinished>.Create;
     FWakeup := TEvent.Create(nil, False, False, '');
     FResultTimeoutMs := result_timeout_ms;
+    {$IFNDEF CASSOTIS_FIXED_LM_WORK}
     FWorker := TncLocalCompletionWorker.Create(Self);
     FWorker.Start;
+    {$ENDIF}
 end;
 
 destructor TncLocalCompletionHost.Destroy;
 begin
     if FWorker <> nil then
     begin
+        FMailbox.Clear;
         FWorker.Terminate;
         FWakeup.SetEvent;
         FWorker.WaitFor;
@@ -105,27 +107,10 @@ begin
         FWorker.Free;
     end;
     FCharLm := nil;
+    FMailbox.Free;
     FWakeup.Free;
     FLock.Free;
     inherited Destroy;
-end;
-
-function TncLocalCompletionHost.PopTask(
-    out task: TncLocalCompletionTask): Boolean;
-begin
-    task := Default(TncLocalCompletionTask);
-    FLock.Acquire;
-    try
-        Result := FHasPendingTask;
-        if Result then
-        begin
-            task := FPendingTask;
-            FPendingTask := Default(TncLocalCompletionTask);
-            FHasPendingTask := False;
-        end;
-    finally
-        FLock.Release;
-    end;
 end;
 
 // A tail word's first replace_units syllables are exactly the last typed
@@ -244,6 +229,7 @@ begin
     end;
     // The LM's confident continuation follows, so that a word is not cut after
     // its first character; the engine reads it from the dictionary.
+    if nc_lm_cancelled then Exit;
     if chosen.lm_next then
         completion_result.extension := nc_char_lm_extend_continuation(char_lm,
             task.request.context_text, chosen.base_text + chosen.suffix_text,
@@ -256,102 +242,77 @@ begin
         (nc_monotonic_tick_ms - started_at <= FResultTimeoutMs);
 end;
 
-procedure TncLocalCompletionHost.StoreFinished(
-    const task: TncLocalCompletionTask; const accepted: Boolean;
-    const completion_result: TncLongNeuralCompletionResult);
+procedure TncLocalCompletionHost.ExecuteTask(const task: TncLocalCompletionTask);
+var finished: TncLocalCompletionFinished; outcome: TncLmOutcome; saved_flag: PLongInt;
+    saved_trace: TncLmTraceId;
 begin
-    FLock.Acquire;
+    finished := Default(TncLocalCompletionFinished);
+    finished.task := task;
+    outcome := lm_unchanged;
+    saved_flag := nc_lm_flag;
+    saved_trace := nc_lm_current;
+    if nc_lm_cancel_background then nc_lm_flag := task.job.Flag;
+    if nc_lm_tracing then begin nc_lm_current := task.trace; nc_lm_event(task.trace, 'start'); end;
     try
-        FFinished.task := task;
-        FFinished.accepted := accepted;
-        FFinished.completion_result := completion_result;
-        FHasFinished := True;
+        try
+            if not nc_lm_cancelled then
+                finished.accepted := RunTask(task, finished.completion_result);
+            if nc_lm_cancelled then outcome := lm_replaced
+            else if finished.accepted then outcome := lm_success;
+        except
+            outcome := lm_failed;
+            finished.accepted := False;
+        end;
+        FMailbox.Finish(task.job, finished, outcome);
+        if nc_lm_tracing then nc_lm_event(task.trace, 'finish', Ord(outcome));
     finally
-        FLock.Release;
+        nc_lm_flag := saved_flag;
+        nc_lm_current := saved_trace;
     end;
 end;
 
 procedure TncLocalCompletionHost.WorkerExecute;
-var
-    task: TncLocalCompletionTask;
-    completion_result: TncLongNeuralCompletionResult;
-    accepted: Boolean;
+var task: TncLocalCompletionTask;
 begin
-    while not FWorker.Terminated do
-    begin
-        if not PopTask(task) then
-        begin
-            FWakeup.WaitFor(250);
-            if FWorker.Terminated then Break;
-            if not PopTask(task) then Continue;
-        end;
-        if FWorker.Terminated then Break;
-        if nc_lm_tracing then
-        begin
-            nc_lm_current := task.trace;
-            nc_lm_event(nc_lm_current, 'start');
-        end;
-        completion_result := Default(TncLongNeuralCompletionResult);
-        try
-            accepted := RunTask(task, completion_result);
-        except
-            accepted := False;
-        end;
-        StoreFinished(task, accepted, completion_result);
+    while not FWorker.Terminated do begin
+        if FMailbox.Claim(task) then ExecuteTask(task)
+        else FWakeup.WaitFor(250);
     end;
 end;
 
 function TncLocalCompletionHost.Enqueue(const task: TncLocalCompletionTask): Boolean;
 {$IFDEF CASSOTIS_FIXED_LM_WORK}
-var output: TncLongNeuralCompletionResult; accepted: Boolean; previous: TncLmTraceId;
+var claimed: TncLocalCompletionTask;
 {$ENDIF}
 begin
-    Result := False;
-    if (task.context_id = 0) or (task.request.query_prefix = '') or
-        (task.request.top1_anchor_path = '') then Exit;
-    {$IFDEF CASSOTIS_FIXED_LM_WORK}
-    // The fixed-work fixture settles each key before sending the next. Finish
-    // Tab before queuing one-key scoring, so neither can lose the model gate.
-    previous := nc_lm_current;
-    nc_lm_current := task.trace;
-    try
-        accepted := RunTask(task, output);
-        StoreFinished(task, accepted, output);
-    finally
-        nc_lm_current := previous;
-    end;
-    Exit(True);
-    {$ENDIF}
+    Result := (task.job <> nil) and (task.context_id <> 0) and (task.request.query_prefix <> '') and
+        (task.request.top1_anchor_path <> '');
+    if not Result then Exit;
     FLock.Acquire;
-    try
-        if FCharLm = nil then Exit;
-        FPendingTask := task;
-        FHasPendingTask := True;
-        FHasFinished := False;
-        Result := True;
-    finally
-        FLock.Release;
-    end;
-    if Result then FWakeup.SetEvent;
+    try Result := FCharLm <> nil; finally FLock.Release; end;
+    if not Result then Exit;
+    FMailbox.Put(task.job, task);
+    {$IFDEF CASSOTIS_FIXED_LM_WORK}
+    if FMailbox.Claim(claimed) then ExecuteTask(claimed);
+    {$ELSE}
+    FWakeup.SetEvent;
+    {$ENDIF}
 end;
 
-function TncLocalCompletionHost.TryPopFinishedFor(const context_id: QWord;
-    out finished: TncLocalCompletionFinished): Boolean;
+function TncLocalCompletionHost.TryPopFinishedFor(instance, sequence: QWord;
+    out finished: TncLocalCompletionFinished; out outcome: TncLmOutcome): Boolean;
 begin
-    finished := Default(TncLocalCompletionFinished);
-    FLock.Acquire;
-    try
-        Result := FHasFinished and
-            (FFinished.task.context_id = context_id);
-        if Result then
-        begin
-            finished := FFinished;
-            FFinished := Default(TncLocalCompletionFinished);
-            FHasFinished := False;
-        end;
-    finally
-        FLock.Release;
-    end;
+    Result := FMailbox.Take(instance, sequence, finished, outcome);
+end;
+
+procedure TncLocalCompletionHost.Invalidate(instance: QWord);
+begin
+    FMailbox.Invalidate(instance);
+end;
+
+procedure TncLocalCompletionHost.Clear;
+begin
+    FMailbox.Clear;
 end;
 
 procedure TncLocalCompletionHost.SetCharLm(const model: IncCharLm);

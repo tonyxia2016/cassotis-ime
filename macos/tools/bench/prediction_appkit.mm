@@ -8,17 +8,35 @@
 #include <cstdlib>
 #include <vector>
 
+@interface CassotisInputSession (BenchTick)
+- (void)tick;
+@end
+
 @interface BenchField : NSTextView
 @property(nonatomic) BOOL hideRange;
 @property(nonatomic) BOOL reportZeroLength;
 @property(nonatomic) BOOL simulateEmptyParagraph;
 @property(nonatomic) BOOL staleInitialCaret;
+@property(nonatomic) NSTimeInterval successorCaretDelay;
+@property(nonatomic) NSTimeInterval successorCaretReadyAt;
+@property(nonatomic) NSRange previousCaret;
+@property(nonatomic, copy) void (^onSelectionRead)(void);
+@property(nonatomic, copy) NSString *hostIdentifier;
 @property(nonatomic) NSUInteger committedLayoutBreaks;
 @property(nonatomic) NSTimeInterval wroteAt;
 @property(nonatomic) NSTimeInterval markedAt;
 @end
 @implementation BenchField
+- (NSString *)bundleIdentifier { return self.hostIdentifier; }
 - (NSRange)selectedRange {
+    if(self.onSelectionRead) {
+        NSRange previous=[super selectedRange];
+        void (^action)(void)=self.onSelectionRead;
+        self.onSelectionRead=nil;
+        action();
+        return previous;
+    }
+    if(NSProcessInfo.processInfo.systemUptime<self.successorCaretReadyAt) return self.previousCaret;
     return self.staleInitialCaret?NSMakeRange(11,0):[super selectedRange];
 }
 - (NSInteger)length { return self.reportZeroLength?0:(NSInteger)self.string.length; }
@@ -50,8 +68,13 @@
     [super setMarkedText:text selectedRange:selection replacementRange:range];
 }
 - (void)insertText:(id)text replacementRange:(NSRange)range {
+    NSRange before=[super selectedRange];
     [super insertText:text replacementRange:range];
     self.wroteAt=NSProcessInfo.processInfo.systemUptime;
+    if(self.successorCaretDelay>0 && [text isEqual:@"学习"]) {
+        self.previousCaret=before;
+        self.successorCaretReadyAt=self.wroteAt+self.successorCaretDelay;
+    }
 }
 @end
 
@@ -128,6 +151,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     NSWindow *window=[[NSWindow alloc] initWithContentRect:NSMakeRect(40,80,440,160)
         styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
     BenchField *field=[[BenchField alloc] initWithFrame:window.contentView.bounds];
+    field.hostIdentifier=@"com.apple.TextEdit";
     field.identifier=@"scratch.one"; window.contentView=field;
     [window makeFirstResponder:field];
     checkRerankedClick(field);
@@ -169,11 +193,30 @@ int main(int argc, char **argv) { @autoreleasepool {
             check(key(session,@" ",kVK_Space) && [field.string isEqual:@"努力"] && field.wroteAt>=press,"host commit");
             hostCommit.push_back((field.wroteAt-press)*1000);
         }}
+        // Capture the suggestion exposed by the real panel, then dispatch the
+        // configured completion key and read the text back from the host.
+        unsigned tabCommits=0;
+        for(int i=0;i<std::min(10,samples);++i) { @autoreleasepool {
+            blank();
+            letters(session,@"nuli");
+            const auto deadline=NSProcessInfo.processInfo.systemUptime+.9;
+            NSButton *suggestion=nil;
+            do {
+                suggestion=button(session.panel.contentView,@"candidate-completion");
+                if(suggestion.enabled && session.panel.visible) break;
+                [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.005]];
+            } while(NSProcessInfo.processInfo.systemUptime<deadline);
+            NSString *label=suggestion.accessibilityLabel;
+            check(suggestion.enabled && [label hasPrefix:@"补全，"],"visible Tab offer");
+            NSString *offered=[label substringFromIndex:[@"补全，" length]];
+            check(key(session,@"\t",kVK_Tab) && [field.string isEqual:offered],"Tab commits the offered text");
+            ++tabCommits;
+        }}
         auto p95=[](const auto& v) { return v.empty()?0.:percentile(v); };
         std::printf("{\"measurement_version\":2,\"backend\":\"coreml\",\"samples\":%d,\"missing_marked\":%u,"
             "\"missing_candidate\":%u,\"missing_tab\":%u,\"key_to_marked_p95_ms\":%.3f,\"key_to_candidate_p95_ms\":%.3f,"
-            "\"key_to_tab_p95_ms\":%.3f,\"space_to_host_p95_ms\":%.3f}\n",
-            samples,noMarked,noCandidate,noTab,p95(marked),p95(firstCandidate),p95(tab),p95(hostCommit));
+            "\"key_to_tab_p95_ms\":%.3f,\"space_to_host_p95_ms\":%.3f,\"tab_host_matches\":%u}\n",
+            samples,noMarked,noCandidate,noTab,p95(marked),p95(firstCandidate),p95(tab),p95(hostCommit),tabCommits);
         [session deactivate];
         return noCandidate || noMarked ? 1 : 0;
     }
@@ -201,6 +244,19 @@ int main(int argc, char **argv) { @autoreleasepool {
     [oldButton sendAction:oldButton.action to:oldButton.target];
     check([field.string isEqual:@"努力学习方法"],"stale double click");
     [session selectCandidate:0]; check([field.string isEqual:@"努力学习方法就是"],"third list");
+    field.successorCaretDelay=.045;
+    blank(); effort(session,field); [session selectCandidate:0];
+    check([field.string isEqual:@"努力学习"] && !session.panel.visible,"wait for the native successor caret");
+    [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.12]];
+    [session selectCandidate:0];
+    check([field.string isEqual:@"努力学习方法"],"accept the successor after a delayed native readback");
+    field.successorCaretDelay=0;
+    blank(); effort(session,field);
+    field.onSelectionRead=^{ [session selectCandidate:0]; };
+    [session tick];
+    check([field.string isEqual:@"努力学习"] && session.panel.visible,"an old range reply cannot dismiss a successor");
+    [session selectCandidate:0];
+    check([field.string isEqual:@"努力学习方法"],"the successor survives a reentrant IMK read");
     blank(); effort(session,field); letters(session,@"mingtian"); key(session,@" ",kVK_Space);
     check([field.string isEqual:@"努力明天"],"ignore predictions and type a new word");
     blank(); effort(session,field); field.selectedRange=NSMakeRange(1,0); [session selectCandidate:0];
@@ -224,6 +280,21 @@ int main(int argc, char **argv) { @autoreleasepool {
     blank(); effort(session,field); field.hideRange=YES; [session selectCandidate:0];
     check([field.string isEqual:@"努力"] && !session.panel.visible,"unreadable document");
     field.reportZeroLength=YES;
+    field.hostIdentifier=@"com.google.Chrome";
+    blank(); effort(session,field); [session selectCandidate:0];
+    check(!session.panel.visible && [field.string isEqual:@"努力"],"opaque browser text cannot authorize a successor");
+    field.string=@"改动"; field.selectedRange=NSMakeRange(2,0); [session selectCandidate:0];
+    check([field.string isEqual:@"改动"],"stale browser selection cannot append after a host edit");
+    field.reportZeroLength=NO;
+    blank(); effort(session,field); [session selectCandidate:0];
+    check([field.string isEqual:@"努力学习"],"browser native field with a reported length can confirm a successor");
+    field.hostIdentifier=@"test.cassotis.unknown-host"; field.reportZeroLength=YES;
+    blank(); effort(session,field); [session selectCandidate:0];
+    check([field.string isEqual:@"努力"] && !session.panel.visible,"unidentified zero-length host");
+    field.hostIdentifier=nil;
+    blank(); effort(session,field); [session selectCandidate:0];
+    check([field.string isEqual:@"努力"] && !session.panel.visible,"a missing client identity cannot use the foreground app");
+    field.hostIdentifier=@"com.apple.TextEdit";
     blank(); effort(session,field); [session selectCandidate:0]; [session selectCandidate:0];
     check([field.string isEqual:@"努力学习方法"],"successive choices with no reported length");
     blank(); effort(session,field);

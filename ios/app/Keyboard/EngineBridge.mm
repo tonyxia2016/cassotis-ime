@@ -102,9 +102,13 @@ static CassotisKeyResult *wrap(const Result &r) {
     return [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
 }
 + (uint64_t)footprint { return memorySnapshot().footprint; }
++ (uint64_t)taskEnergyNanojoules { return cassotis::taskEnergyNanojoules(); }
 + (uint64_t)footprintPeak { return memorySnapshot().footprintPeak; }
 + (uint64_t)available { return memorySnapshot().available; }
 + (void)setOption:(NSString *)name value:(int32_t)value { cassotis_core_set_option(name.UTF8String, value); }
++ (uint64_t)beginPoll { return cassotis_core_begin_poll(); }
++ (void)endPoll:(uint64_t)ticket { cassotis_core_end_poll(ticket); }
++ (void)interruptPoll:(uint64_t)ticket { cassotis_core_interrupt_poll(ticket); }
 + (void)interrupt { cassotis_core_interrupt(); }
 + (void)applyMemoryPolicy:(NSDictionary<NSString *, NSString *> *)options {
     int32_t (^number)(NSString *, int32_t) = ^int32_t(NSString *key, int32_t fallback) {
@@ -121,6 +125,8 @@ static CassotisKeyResult *wrap(const Result &r) {
     // The Tab completion's model work in the background: the longer continuation
     // and the rerank of the one shown, which polls bring in (acceptCompletion).
     cassotis_core_set_option("char_lm_async", number(@"async", 1));
+    cassotis_core_set_option("lm_cancel_background", number(@"cancel_bg", 0));
+    cassotis_core_set_option("lm_cancel_foreground", number(@"cancel_fg", 0));
     cassotis_core_set_option("tab_early_stop", number(@"tab_early_stop", 1));
     cassotis_core_set_option("deterministic_search", number(@"det", 0));
 }

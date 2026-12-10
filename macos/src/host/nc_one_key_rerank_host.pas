@@ -6,13 +6,14 @@ unit nc_one_key_rerank_host;
 
 interface
 
-uses Classes, SyncObjs, nc_types, nc_char_lm, nc_engine_intf, nc_lm_trace;
+uses Classes, SyncObjs, nc_types, nc_char_lm, nc_engine_intf, nc_lm_trace, nc_lm_work;
 
 type
     TncOneKeyRerankTask = record
         dictionary_variant: TncDictionaryVariant;
         context_id, context_instance_id, generation_id: QWord;
         trace: TncLmTraceId;
+        job: IncLmJob;
         request: TncOneKeyRerankRequest;
     end;
 
@@ -32,24 +33,21 @@ type
         constructor Create(const owner: TncOneKeyRerankHost);
     end;
 
-    { One latest task, one finished slot. Delivery is polled on the engine
-      thread and checked against the context instance and input generation. }
+    { Work for an instance may only complete its currently expected sequence. }
     TncOneKeyRerankHost = class
     private
-        FLock: TCriticalSection;
         FWakeup: TEvent;
         FWorker: TncOneKeyRerankWorker;
         FModel: IncCharLm;
-        FPending: TncOneKeyRerankTask;
-        FFinished: TncOneKeyRerankFinished;
-        FHasPending, FHasFinished: Boolean;
+        FMailbox: TncLmMailbox<TncOneKeyRerankTask,TncOneKeyRerankFinished>;
         procedure WorkerExecute;
     public
         constructor Create(const model: IncCharLm);
         destructor Destroy; override;
         function Enqueue(const task: TncOneKeyRerankTask): Boolean;
-        function TryPopFinishedFor(const context_id: QWord;
-            out finished: TncOneKeyRerankFinished): Boolean;
+        function TryPopFinishedFor(instance, sequence: QWord; out finished: TncOneKeyRerankFinished; out outcome: TncLmOutcome): Boolean;
+        procedure Invalidate(instance: QWord);
+        procedure Clear;
     end;
 
 implementation
@@ -71,7 +69,7 @@ end;
 constructor TncOneKeyRerankHost.Create(const model: IncCharLm);
 begin
     inherited Create;
-    FLock := TCriticalSection.Create;
+    FMailbox := TncLmMailbox<TncOneKeyRerankTask,TncOneKeyRerankFinished>.Create;
     FWakeup := TEvent.Create(nil, False, False, '');
     FModel := model;
     FWorker := TncOneKeyRerankWorker.Create(Self);
@@ -82,55 +80,37 @@ destructor TncOneKeyRerankHost.Destroy;
 begin
     if FWorker <> nil then
     begin
+        FMailbox.Clear;
         FWorker.Terminate;
         FWakeup.SetEvent;
         FWorker.WaitFor;
         FWorker.Free;
     end;
     FModel := nil;
+    FMailbox.Free;
     FWakeup.Free;
-    FLock.Free;
     inherited;
 end;
 
 function TncOneKeyRerankHost.Enqueue(const task: TncOneKeyRerankTask): Boolean;
 begin
-    Result := (FModel <> nil) and (task.context_id <> 0) and
+    Result := (task.job <> nil) and (FModel <> nil) and (task.context_id <> 0) and
         (Length(task.request.candidates) >= 2);
     if not Result then Exit;
-    FLock.Acquire;
-    try
-        FPending := task;
-        FHasPending := True;
-        FHasFinished := False;
-    finally
-        FLock.Release;
-    end;
+    FMailbox.Put(task.job, task);
     FWakeup.SetEvent;
 end;
 
 procedure TncOneKeyRerankHost.WorkerExecute;
 var
     finished: TncOneKeyRerankFinished;
-    available: Boolean;
+    outcome: TncLmOutcome;
     model: IncCharLm;
 begin
     while not FWorker.Terminated do
     begin
         finished := Default(TncOneKeyRerankFinished);
-        FLock.Acquire;
-        try
-            available := FHasPending;
-            if available then
-            begin
-                finished.task := FPending;
-                FPending := Default(TncOneKeyRerankTask);
-                FHasPending := False;
-            end;
-        finally
-            FLock.Release;
-        end;
-        if not available then
+        if not FMailbox.Claim(finished.task) then
         begin
             FWakeup.WaitFor(250);
             Continue;
@@ -140,45 +120,44 @@ begin
             nc_lm_current := finished.task.trace;
             nc_lm_event(nc_lm_current, 'start');
         end;
+        if nc_lm_cancel_background then nc_lm_flag := finished.task.job.Flag;
+        outcome := lm_unchanged;
         finished.chosen := finished.task.request.incumbent;
         try
             model := FModel;
             if finished.task.dictionary_variant = dv_traditional then
                 model := nc_traditional_char_lm(model);
-            finished.changed := nc_char_lm_choose_completion(model,
+            finished.changed := not nc_lm_cancelled and nc_char_lm_choose_completion(model,
                 finished.task.request.context, finished.task.request.candidates,
                 finished.task.request.incumbent, finished.task.request.typed_units,
                 finished.chosen) and (finished.chosen <> finished.task.request.incumbent);
         except
-            // Preserve the already-visible lexical result on inference failure.
+            outcome := lm_failed;
             finished.changed := False;
         end;
-        FLock.Acquire;
-        try
-            FFinished := finished;
-            FHasFinished := True;
-        finally
-            FLock.Release;
-        end;
+        if nc_lm_cancelled then outcome := lm_replaced
+        else if finished.changed then outcome := lm_success;
+        nc_lm_flag := nil;
+        FMailbox.Finish(finished.task.job, finished, outcome);
+        if nc_lm_tracing then nc_lm_event(finished.task.trace, 'finish', Ord(outcome));
     end;
 end;
 
-function TncOneKeyRerankHost.TryPopFinishedFor(const context_id: QWord;
-    out finished: TncOneKeyRerankFinished): Boolean;
+function TncOneKeyRerankHost.TryPopFinishedFor(instance, sequence: QWord;
+    out finished: TncOneKeyRerankFinished; out outcome: TncLmOutcome): Boolean;
 begin
-    finished := Default(TncOneKeyRerankFinished);
-    FLock.Acquire;
-    try
-        Result := FHasFinished and (FFinished.task.context_id = context_id);
-        if Result then
-        begin
-            finished := FFinished;
-            FFinished := Default(TncOneKeyRerankFinished);
-            FHasFinished := False;
-        end;
-    finally
-        FLock.Release;
-    end;
+    Result := FMailbox.Take(instance, sequence, finished, outcome);
 end;
+
+procedure TncOneKeyRerankHost.Invalidate(instance: QWord);
+begin
+    FMailbox.Invalidate(instance);
+end;
+
+procedure TncOneKeyRerankHost.Clear;
+begin
+    FMailbox.Clear;
+end;
+
 
 end.

@@ -27,7 +27,10 @@ exports
     cassotis_core_model_state,
     cassotis_core_parse_phrases,
     cassotis_core_interrupt,
-    cassotis_core_try_interrupt;
+    cassotis_core_try_interrupt,
+    cassotis_core_begin_poll,
+    cassotis_core_end_poll,
+    cassotis_core_interrupt_poll;
 
 begin
 end.

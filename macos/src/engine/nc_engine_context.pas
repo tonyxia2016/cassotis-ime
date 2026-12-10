@@ -51,7 +51,7 @@ type
         Prediction: TncPostCommitPrediction;
         BeforeRerank: TncRerankedViewport;
         PredictionCapable: Boolean;
-        TraceKey: QWord;
+        TraceKey, TabSequence, OneKeySequence: QWord;
         LongCompletionPending, OneKeyRerankPending, LearnedCandidatesInvalid: Boolean;
         // The last key ran without the character LM; the next poll reruns its
         // candidates with it (char_lm_deferred).

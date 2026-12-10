@@ -17,6 +17,7 @@ struct MemorySnapshot {
     uint64_t available = 0;      // os_proc_available_memory(), 0 off iOS
 };
 MemorySnapshot memorySnapshot();
+uint64_t taskEnergyNanojoules();
 nc_lm_metrics_v1 beginModelMeasurement();
 std::string endModelMeasurement(const nc_lm_metrics_v1 &before);
 
@@ -49,6 +50,7 @@ struct ReplayResult {
     double seconds = 0, p50 = 0, p95 = 0, p99 = 0, worst = 0, mean = 0;
     double uiP50 = 0, uiP95 = 0, uiP99 = 0, uiWorst = 0;  // engine plus onKey
     uint64_t digest = 0;
+    uint64_t energyNanojoules = 0;
     MemorySnapshot start, end;
     uint64_t minAvailable = 0;
     // Set by the driver: cassotis_core_model_state before the replay (-2: not

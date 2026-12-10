@@ -317,6 +317,7 @@ static bool mouseDownAfter(NSTimeInterval timestamp) {
     NSUInteger _predictionCaret, _predictionLength;
     NSString *_predictionLeft, *_predictionRight;
     __weak id<IMKTextInput> _predictionClient;
+    NSNumber *_canVerifyUnreportedLength;
     uint32_t _predictionMouseDownCount;
     NSTimeInterval _predictionObservedAt;
     uint64_t _predictionEpoch, _predictionSequence;
@@ -471,6 +472,7 @@ static bool mouseDownAfter(NSTimeInterval timestamp) {
     if(newActivation)
         _modifiers=CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState)&NSEventModifierFlagCapsLock;
     if(newActivation) {
+        _canVerifyUnreportedLength=nil;
         NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
         _modeHintReason=(!modeSourceKnown || now<modeSourceActivationUntil)
             ?ModeHintReason::Activation:ModeHintReason::Focus;
@@ -630,6 +632,35 @@ static NSUInteger predictionRightLength(id<IMKTextInput> client, NSUInteger care
     }
     return low;
 }
+- (BOOL)canVerifyUnreportedLength {
+    if(!_canVerifyUnreportedLength) {
+        // A foreground application can change during an IMK round trip. Only
+        // the input client's own identity can vouch for a zero-length proxy.
+        NSString *identifier=nil;
+        @try {
+            if([self.client respondsToSelector:@selector(bundleIdentifier)]) identifier=[self.client bundleIdentifier];
+        } @catch(NSException *exception) { (void)exception; }
+        BOOL chromium=[identifier isEqual:@"com.google.Chrome"] || [identifier isEqual:@"org.chromium.Chromium"];
+        NSURL *url=nil;
+        if(!chromium && identifier.length) {
+            url=[NSRunningApplication runningApplicationsWithBundleIdentifier:identifier].firstObject.bundleURL;
+            if(!url) url=[NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:identifier];
+            NSURL *frameworks=url ? [NSBundle bundleWithURL:url].privateFrameworksURL : nil;
+            NSArray<NSURL *> *entries=frameworks ? [NSFileManager.defaultManager contentsOfDirectoryAtURL:frameworks
+                includingPropertiesForKeys:nil options:NSDirectoryEnumerationSkipsHiddenFiles error:nil] : nil;
+            for(NSURL *entry in entries) {
+                if(![entry.pathExtension isEqual:@"framework"]) continue;
+                if([entry.lastPathComponent isEqual:@"Electron Framework.framework"] ||
+                   [[entry URLByAppendingPathComponent:@"Resources/chrome_100_percent.pak"] checkResourceIsReachableAndReturnError:nil]) {
+                    chromium=YES;
+                    break;
+                }
+            }
+        }
+        _canVerifyUnreportedLength=@(url!=nil && !chromium);
+    }
+    return _canVerifyUnreportedLength.boolValue;
+}
 - (BOOL)readPredictionLeft:(NSString **)left right:(NSString **)right
                      caret:(NSUInteger *)caret length:(NSUInteger *)length discoverRight:(BOOL)discoverRight {
     @try {
@@ -637,6 +668,9 @@ static NSUInteger predictionRightLength(id<IMKTextInput> client, NSUInteger care
         NSRange range=[client selectedRange];
         NSInteger size=[client length];
         if(!client || size<0 || size==NSNotFound || range.length || range.location>NSIntegerMax-64) return NO;
+        // With no document length, Chromium's two range APIs can both echo
+        // the preceding field even after focus or the DOM text has changed.
+        if(size==0 && range.location>0 && ![self canVerifyUnreportedLength]) return NO;
         NSUInteger n=MIN(range.location,64), m=0;
         NSRange prefix=NSMakeRange(range.location-n,n);
         NSString *a=nil, *b=nil;
@@ -681,8 +715,10 @@ static NSUInteger predictionRightLength(id<IMKTextInput> client, NSUInteger care
 - (BOOL)predictionPositionMatchesSettlingEmptyLine:(BOOL)settling {
     NSString *left=nil, *right=nil;
     NSUInteger caret=0, length=0;
+    auto epoch=_predictionEpoch, sequence=_predictionSequence;
     if(!_active || !_predictionClient || _predictionClient!=self.client || !_predictionLeft ||
        ![self readPredictionLeft:&left right:&right caret:&caret length:&length discoverRight:settling] ||
+       epoch!=_predictionEpoch || sequence!=_predictionSequence ||
        caret!=_predictionCaret || ![_predictionLeft isEqual:left]) return NO;
     if(settling) {
         if(length-caret!=right.length || !(right.length==0 || [right isEqual:@"\n"] || [right isEqual:@"\n\n"])) return NO;
@@ -697,11 +733,11 @@ static NSUInteger predictionRightLength(id<IMKTextInput> client, NSUInteger care
        (_predictionCaret && ![_predictionLeft hasSuffix:@"\n"]))) return NO;
     @try {
         id<IMKTextInput> client=self.client;
-        if(client!=_predictionClient || [client length]!=0 ||
+        if(client!=_predictionClient || [client length]!=0 || ![self canVerifyUnreportedLength] ||
            ![(id)client respondsToSelector:@selector(stringFromRange:actualRange:)]) return NO;
         NSRange marked=[client markedRange], selected=[client selectedRange];
-        // Chromium exposes the IME-owned marked range even when it omits the
-        // marked string from document reads. The committed text is read back in full.
+        // The client can expose the IME-owned marked range while omitting
+        // its text from document reads. Verify the committed text in full.
         NSUInteger start=_predictionLeft?_predictionCaret:0;
         if(marked.location!=start || marked.length!=preeditLength || selected.length ||
            selected.location!=NSMaxRange(marked) || predictionSlice(client,NSMakeRange(selected.location,1))) return NO;
@@ -714,14 +750,22 @@ static NSUInteger predictionRightLength(id<IMKTextInput> client, NSUInteger care
         return YES;
     } @catch(NSException *exception) { (void)exception; return NO; }
 }
-- (void)observePrediction:(BOOL)retry settlingEmptyLine:(BOOL)settling {
+- (void)observePrediction:(NSUInteger)retries settlingEmptyLine:(BOOL)settling {
     if(!_predictionReadback) return;
+    uint64_t epoch=_predictionEpoch, sequence=_predictionSequence, token=_result.predictionToken;
     NSTimeInterval observedAt=NSProcessInfo.processInfo.systemUptime;
-    if(![self predictionPositionMatchesSettlingEmptyLine:settling]) {
-        if(retry) {
-            uint64_t epoch=_predictionEpoch, token=_result.predictionToken;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if(self->_predictionEpoch==epoch && self->_result.predictionToken==token) [self observePrediction:NO settlingEmptyLine:NO];
+    BOOL matches=[self predictionPositionMatchesSettlingEmptyLine:settling];
+    if(_predictionEpoch!=epoch || _predictionSequence!=sequence || _result.predictionToken!=token) return;
+    if(!matches) {
+        if(retries) {
+            uint32_t clicks=mouseDownCount();
+            // Native IMK clients can still return the old caret after insertion.
+            // Keep choices hidden until a full readback matches, at most 75 ms.
+            int64_t delay=(retries==2?25:50)*NSEC_PER_MSEC;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,delay),dispatch_get_main_queue(), ^{
+                if(self->_predictionEpoch!=epoch || self->_predictionSequence!=sequence || self->_result.predictionToken!=token) return;
+                if(mouseDownCount()!=clicks) { [self clearPrediction]; return; }
+                [self observePrediction:retries-1 settlingEmptyLine:NO];
             });
         } else [self clearPrediction];
         return;
@@ -753,26 +797,31 @@ static NSUInteger predictionRightLength(id<IMKTextInput> client, NSUInteger care
         uint64_t epoch=_predictionEpoch, token=_result.predictionToken;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,50*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
             if(self->_predictionEpoch==epoch && self->_result.predictionToken==token)
-                [self observePrediction:NO settlingEmptyLine:YES];
+                [self observePrediction:0 settlingEmptyLine:YES];
         });
-    } else [self observePrediction:YES settlingEmptyLine:NO];
+    } else [self observePrediction:2 settlingEmptyLine:NO];
 }
 - (void)choosePrediction:(NSInteger)slot {
+    auto token=_result.predictionToken, epoch=_predictionEpoch, sequence=_predictionSequence;
     if(_result.predictionMode!=cassotis::PredictionMode::List || slot<0 ||
-        (size_t)slot>=_result.candidates.size() || ![self predictionPositionMatches]) { [self clearPrediction]; return; }
+        (size_t)slot>=_result.candidates.size()) { [self clearPrediction]; return; }
+    BOOL matches=[self predictionPositionMatches];
+    if(_result.predictionToken!=token || _predictionEpoch!=epoch || _predictionSequence!=sequence) return;
+    if(!matches) { [self clearPrediction]; return; }
     auto word=_result.candidates[slot].text;
-    auto token=_result.predictionToken, epoch=_predictionEpoch;
     try {
-        auto chosen=_engine->choosePrediction(token,epoch,++_predictionSequence,_result.candidateRevision,(int32_t)slot,word);
-        if(_result.predictionToken!=token || _predictionEpoch!=epoch) return;
-        if(chosen.predictionMode!=cassotis::PredictionMode::Append || chosen.commit!=word ||
-            ![self predictionPositionMatches]) { [self clearPrediction]; return; }
+        sequence=++_predictionSequence;
+        auto chosen=_engine->choosePrediction(token,epoch,sequence,_result.candidateRevision,(int32_t)slot,word);
+        matches=chosen.predictionMode==cassotis::PredictionMode::Append && chosen.commit==word && [self predictionPositionMatches];
+        if(_result.predictionToken!=token || _predictionEpoch!=epoch || _predictionSequence!=sequence) return;
+        if(!matches) { [self clearPrediction]; return; }
         _result=std::move(chosen); // queued clicks can no longer select the old list
         id client=self.client;
         NSString *text=str(word);
         @try { [client insertText:text replacementRange:NSMakeRange(NSNotFound,NSNotFound)]; }
         @catch(NSException *exception) { (void)exception; [_panel orderOut:nil]; [self clearPrediction]; return; }
-        if(_predictionEpoch==epoch && client==self.client) [self expectPredictionAfter:text settlingEmptyLine:NO];
+        if(_predictionEpoch==epoch && _predictionSequence==sequence && client==self.client)
+            [self expectPredictionAfter:text settlingEmptyLine:NO];
         if(_result.predictionMode!=cassotis::PredictionMode::List) [_panel orderOut:nil];
     } catch(...) { [self clearPrediction]; }
 }
@@ -841,7 +890,11 @@ static NSUInteger predictionRightLength(id<IMKTextInput> client, NSUInteger care
             [self clearPrediction]; return;
         }
         _predictionMouseDownCount=clicks;
-        if(![self predictionPositionMatches]) [self clearPrediction];
+        // An IMK range request can dispatch a nested key event. The old
+        // document snapshot must never dismiss the list that event published.
+        auto epoch=_predictionEpoch, sequence=_predictionSequence;
+        if(![self predictionPositionMatches] && _predictionEpoch==epoch && _predictionSequence==sequence)
+            [self clearPrediction];
         return;
     }
     if(!_result.pending) return;
@@ -1022,8 +1075,11 @@ static NSUInteger predictionRightLength(id<IMKTextInput> client, NSUInteger care
             bool configured=false;
             for(const auto &shortcut:state.shortcuts)
                 if(!shortcut.disabled && shortcut.key==vk && shortcut.modifiers==(key.modifiers&7)) configured=true;
-            if(_result.predictionMode==cassotis::PredictionMode::List && _panel.visible && !configured &&
-                state.predictionEnabled && !(key.modifiers&15) && [self predictionPositionMatches]) {
+            auto epoch=_predictionEpoch, sequence=_predictionSequence;
+            BOOL accepts=_result.predictionMode==cassotis::PredictionMode::List && _panel.visible && !configured &&
+                state.predictionEnabled && !(key.modifiers&15) && [self predictionPositionMatches];
+            if(_predictionEpoch!=epoch || _predictionSequence!=sequence) return NO;
+            if(accepts) {
                 if(key.special==4) { [self clearPrediction]; return YES; }
                 if(key.special==10 || (key.special==9 && _result.selected>=0)) {
                     _result.selected=std::clamp(_result.selected+(key.special==10?1:-1),0,(int)_result.candidates.size()-1);

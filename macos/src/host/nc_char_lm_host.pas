@@ -17,7 +17,7 @@ unit nc_char_lm_host;
 
 interface
 
-uses SysUtils, Classes, SyncObjs, Dynlibs, nc_platform_compat, Generics.Collections, nc_char_lm;
+uses SysUtils, Classes, SyncObjs, Dynlibs, nc_platform_compat, Generics.Collections, nc_char_lm, nc_lm_work;
 
 type
     TncCharLmHost = class(TInterfacedObject, IncCharLm, IncCharLmNext, IncCharLmQuery,
@@ -56,6 +56,7 @@ type
         m_continue: TContinueText;
         m_continue_threshold: TContinueThreshold;
         m_destroy: TDestroyModel;
+        m_bind_cancel: TncBindCancel;
         m_gate: TCriticalSection;
         m_plain_gate: TCriticalSection;
         m_foreground_waiting: Integer;
@@ -277,6 +278,7 @@ var started: QWord;
 begin
     started := nc_monotonic_tick_ms;
     repeat
+        if nc_lm_cancelled then Exit(False);
         if m_gate.TryEnter then
         begin
             if nc_lm_tracing then nc_lm_event(nc_lm_current, 'gate_acquired', nc_monotonic_tick_ms - started);
@@ -424,6 +426,7 @@ begin
             raise EInvalidOp.Create('Incomplete character LM manifest');
         // Checks the vocabulary and the model, then opens it with Core ML or ONNX Runtime.
         m_handle := nc_lm_open_model(folder, files, ['char_lm_vocab.bin'], m_threads, m_module, runtime);
+        m_bind_cancel := TncBindCancel(nc_lm_symbol(m_module, 'nc_lm_bind_cancel_v1'));
         m_destroy := TDestroyModel(nc_lm_symbol(m_module, 'nc_lm_destroy'));
         m_score := TScoreTexts(nc_lm_symbol(m_module, 'nc_lm_score'));
         m_score_next := TScoreTextsNext(nc_lm_symbol(m_module, 'nc_lm_score_next'));
@@ -493,6 +496,7 @@ function TncCharLmHost.score(const background: Boolean; const context: string;
     out logp: TArray<Single>; out next_chars: TArray<string>;
     out next_logp, query_logp: TArray<Single>): Integer;
 var
+    previous_flag: PLongInt;
     key: string;
 begin
     Result := -1;
@@ -500,7 +504,7 @@ begin
     SetLength(next_chars, 0);
     SetLength(next_logp, 0);
     SetLength(query_logp, 0);
-    if not char_lm_ready then Exit;
+    if nc_lm_cancelled or not char_lm_ready then Exit;
     key := '';
     if query_count = 0 then
         key := plain_cache_key(context, texts, min_count, next_texts);
@@ -508,8 +512,10 @@ begin
         Exit(Length(logp));
     if background then
     begin
-        while InterlockedCompareExchange(m_foreground_waiting, 0, 0) > 0 do
+        while InterlockedCompareExchange(m_foreground_waiting, 0, 0) > 0 do begin
+            if nc_lm_cancelled then Exit;
             Sleep(1);
+        end;
         m_gate.Acquire;
     end
     else
@@ -521,12 +527,16 @@ begin
             InterlockedDecrement(m_foreground_waiting);
         end;
     end;
+    previous_flag := nil;
     try
+        if Assigned(m_bind_cancel) and (nc_lm_flag <> nil) then previous_flag := m_bind_cancel(nc_lm_flag);
+        if nc_lm_cancelled then Exit;
         Result := run_score(context, texts, min_count, max_nodes, next_texts, top_k,
             query_chars, query_count, logp, next_chars, next_logp, query_logp);
         if (key <> '') and (Result = Length(texts)) then
             plain_cache_put(key, logp);
     finally
+        if Assigned(m_bind_cancel) and (nc_lm_flag <> nil) then m_bind_cancel(previous_flag);
         m_gate.Release;
     end;
 end;
@@ -722,37 +732,49 @@ end;
 
 function TncCharLmHost.continue_text_threshold(const context, text: string; const max_chars: Integer;
     const min_probability: Double; out chars: TArray<string>; out logp: TArray<Single>): Integer;
+var previous_flag: PLongInt;
 begin
     Result := -1;
     SetLength(chars, 0);
     SetLength(logp, 0);
-    if not char_lm_ready then Exit;
+    if nc_lm_cancelled or not char_lm_ready then Exit;
     InterlockedIncrement(m_foreground_waiting);
     try
         if not enter_foreground then Exit;
     finally
         InterlockedDecrement(m_foreground_waiting);
     end;
+    previous_flag := nil;
     try
+        if Assigned(m_bind_cancel) and (nc_lm_flag <> nil) then previous_flag := m_bind_cancel(nc_lm_flag);
+        if nc_lm_cancelled then Exit;
         Result := run_continue(context, text, max_chars, min_probability, chars, logp);
     finally
+        if Assigned(m_bind_cancel) and (nc_lm_flag <> nil) then m_bind_cancel(previous_flag);
         m_gate.Release;
     end;
 end;
 
 function TncCharLmHost.continue_text_background(const context, text: string;
     const max_chars: Integer; const min_probability: Double; out chars: TArray<string>; out logp: TArray<Single>): Integer;
+var previous_flag: PLongInt;
 begin
     Result := -1;
     SetLength(chars, 0);
     SetLength(logp, 0);
-    if not char_lm_ready then Exit;
-    while InterlockedCompareExchange(m_foreground_waiting, 0, 0) > 0 do
+    if nc_lm_cancelled or not char_lm_ready then Exit;
+    while InterlockedCompareExchange(m_foreground_waiting, 0, 0) > 0 do begin
+        if nc_lm_cancelled then Exit;
         Sleep(1);
+    end;
     m_gate.Acquire;
+    previous_flag := nil;
     try
+        if Assigned(m_bind_cancel) and (nc_lm_flag <> nil) then previous_flag := m_bind_cancel(nc_lm_flag);
+        if nc_lm_cancelled then Exit;
         Result := run_continue(context, text, max_chars, min_probability, chars, logp);
     finally
+        if Assigned(m_bind_cancel) and (nc_lm_flag <> nil) then m_bind_cancel(previous_flag);
         m_gate.Release;
     end;
 end;

@@ -19,6 +19,7 @@
 //
 // --frame-order state-key includes the preflight used by the input session.
 // --events FILE records numeric per-key timings and settlement without text.
+// --edit-pattern retype deletes and retypes the last letter before every commit.
 // Build: xcrun clang++ -std=c++20 -O2 tools/bench/socket_replay.cpp
 //        src/macos/EngineClient.cpp -o build/socket_replay
 #include "../../src/macos/EngineClient.hpp"
@@ -68,6 +69,7 @@ std::string field(std::string text) {
 
 int main(int argc, char **argv) {
     std::string socket, corpus, label = "socket", output, completions, tracePath, eventsPath, frameOrder = "direct";
+    std::string editPattern = "plain";
     unsigned maxKeys = 1519, predictionRuns = 0;
     long paceMicros = 170000, settleMillis = 0;
     for (int i = 1; i + 1 < argc; i += 2) {
@@ -81,12 +83,14 @@ int main(int argc, char **argv) {
         else if (name == "--input-trace") tracePath = value;
         else if (name == "--events") eventsPath = value;
         else if (name == "--frame-order") frameOrder = value;
+        else if (name == "--edit-pattern") editPattern = value;
         else if (name == "--completions") completions = value;
         else if (name == "--label") label = value;
         else if (name == "--output") output = value;
         else { std::fprintf(stderr, "unknown option %s\n", name.c_str()); return 2; }
     }
     if (frameOrder != "direct" && frameOrder != "state-key") return 2;
+    if (editPattern != "plain" && editPattern != "retype") return 2;
     if (predictionRuns) return runPredictionReplay(socket, predictionRuns);
     auto rows = load(corpus);
     if (socket.empty() || rows.empty()) { std::fprintf(stderr, "need --socket and --corpus\n"); return 2; }
@@ -107,6 +111,7 @@ int main(int argc, char **argv) {
     auto ms = [](auto interval) { return std::chrono::duration<double, std::milli>(interval).count(); };
     unsigned keys = 0, sentences = 0, firstHits = 0, pendingKeys = 0;
     unsigned pollsSent = 0, pollsAnswered = 0, pollsApplied = 0, pollsDropped = 0;
+    unsigned backspaces = 0, tabsBeforeCommit = 0;
     bool pending = false;
     Result shown;  // what the input method would draw: a key's result, then each poll's
     auto ready = clock_type::now();
@@ -154,6 +159,7 @@ int main(int argc, char **argv) {
     auto press = [&](const Key &key) {
         auto due = ready + pace;
         waitUntil(due);
+        if (key.special == 5 && !shown.completion.empty()) ++tabsBeforeCommit;
         bool outstanding = client.pollOutstanding();
         auto start = paceMicros ? due : clock_type::now();
         const auto generationBefore = client.generation();
@@ -183,7 +189,7 @@ int main(int argc, char **argv) {
             if (pending) ++settleTimeouts;
         }
         if (events.is_open())
-            events << keys << '\t' << (key.special == 5 ? "commit" : "edit") << '\t' << generationBefore
+            events << keys << '\t' << (key.special == 5 ? "commit" : key.special == 1 ? "backspace" : "edit") << '\t' << generationBefore
                    << '\t' << generationAtKey << '\t' << client.generation() << '\t' << outstanding
                    << '\t' << ms(keyStart - stateStart) << '\t' << ms(keyEnd - keyStart)
                    << '\t' << latency.back() << '\t' << waited << '\t' << !pending << '\t' << pending
@@ -220,6 +226,15 @@ int main(int argc, char **argv) {
             Key k; k.text = std::string(1, c);
             press(k);
         }
+        if (editPattern == "retype" && !s.keys.empty()) {
+            Key erase;
+            erase.special = 1;
+            press(erase);
+            ++backspaces;
+            Key repeat;
+            repeat.text = s.keys.back();
+            press(repeat);
+        }
         Key space; space.special = 5;
         Result r = press(space);
         firstHits += r.commit == s.target;
@@ -233,12 +248,12 @@ int main(int argc, char **argv) {
         " \"pace_us\": %ld, \"pending_keys\": %u, \"p50_ms\": %.2f, \"p95_ms\": %.2f, \"p99_ms\": %.2f, \"worst_ms\": %.2f,\n"
         " \"polls_sent\": %u, \"polls_answered\": %u, \"polls_applied\": %u, \"polls_dropped\": %u,\n"
         " \"frame_order\": \"%s\", \"settle_budget_ms\": %ld, \"settle_timeouts\": %u, \"settle_p95_ms\": %.2f,\n"
-        " \"edit_p99_ms\": %.2f, \"commit_p99_ms\": %.2f}\n",
+        " \"backspaces\": %u, \"tabs_visible_before_commit\": %u, \"edit_p99_ms\": %.2f, \"commit_p99_ms\": %.2f}\n",
         label.c_str(), keys, sentences, firstHits, sentences ? double(firstHits) / sentences : 0.0,
         paceMicros, pendingKeys, percentile(latency, 0.5), percentile(latency, 0.95), percentile(latency, 0.99),
         latency.empty() ? 0.0 : *std::max_element(latency.begin(), latency.end()),
         pollsSent, pollsAnswered, pollsApplied, pollsDropped, frameOrder.c_str(), settleMillis, settleTimeouts,
-        percentile(settleWait, .95), percentile(editLatency, .99), percentile(commitLatency, .99));
+        percentile(settleWait, .95), backspaces, tabsBeforeCommit, percentile(editLatency, .99), percentile(commitLatency, .99));
     std::fputs(json, stdout);
     if (!output.empty()) { std::ofstream(output) << json; }
     return 0;

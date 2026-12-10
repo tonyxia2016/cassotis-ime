@@ -24,12 +24,15 @@
 // length, plus about 10 ms after any idle moment (ios/REPORT-MODEL.md, section 10).
 #import <CoreML/CoreML.h>
 #import <Foundation/Foundation.h>
+#include <TargetConditionals.h>
 #include <mach/mach.h>
+#include <os/log.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cfloat>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
@@ -221,6 +224,11 @@ public:
             NSData* data = [NSData dataWithContentsOfURL:[url_ URLByAppendingPathComponent:@"metadata.json"]];
             id root = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
             id first = [root isKindOfClass:[NSArray class]] && [root count] > 0 ? root[0] : nil;
+#if TARGET_OS_IOS && !TARGET_OS_SIMULATOR && !TARGET_OS_MACCATALYST
+            id type = [first isKindOfClass:[NSDictionary class]] ? first[@"modelType"] : nil;
+            declared_program_ = [type isKindOfClass:[NSDictionary class]] &&
+                [type[@"name"] isEqual:@"MLModelType_mlProgram"];
+#endif
             id functions = [first isKindOfClass:[NSDictionary class]] ? first[@"functions"] : nil;
             if ([functions isKindOfClass:[NSArray class]])
                 for (id function in functions) {
@@ -258,9 +266,27 @@ public:
             configuration.functionName = [NSString stringWithFormat:@"len%d", length];
             NSError* error = nil;
             function->model = [MLModel modelWithContentsOfURL:url_ configuration:configuration error:&error];
-            if (!function->model)
-                throw std::runtime_error(std::string("character LM model unavailable: ") +
-                    (error ? error.localizedDescription.UTF8String : "unknown error"));
+#if TARGET_OS_IOS && !TARGET_OS_SIMULATOR && !TARGET_OS_MACCATALYST
+            // A terminated ANE compiler can surface as a Core ML configuration error on a
+            // valid, named ML Program. Give the service one more open on the loader thread.
+            if (!function->model && declared_program_ &&
+                ([error.domain isEqual:MLModelErrorDomain] || ([error.domain isEqual:NSCocoaErrorDomain] &&
+                 (error.code == NSXPCConnectionInterrupted || error.code == NSXPCConnectionInvalid)))) {
+                os_log_error(OS_LOG_DEFAULT, "cassotis Core ML len%d open failed (%{public}@ %ld), retrying once",
+                             length, error.domain, (long)error.code);
+                std::this_thread::sleep_for(std::chrono::milliseconds(350));
+                error = nil;
+                function->model = [MLModel modelWithContentsOfURL:url_ configuration:configuration error:&error];
+                if (function->model)
+                    os_log(OS_LOG_DEFAULT, "cassotis Core ML len%d open recovered", length);
+            }
+#endif
+            if (!function->model) {
+                NSString* detail = error ? [NSString stringWithFormat:@"%@ %ld: %@", error.domain,
+                    (long)error.code, error.localizedDescription] : @"unknown error";
+                throw std::runtime_error("character LM len" + std::to_string(length) +
+                    " unavailable: " + detail.UTF8String);
+            }
             function->ids = Array(@[@1, @(length)], MLMultiArrayDataTypeInt32);
             function->positions = Array(@[@1, @(length)], MLMultiArrayDataTypeInt32);
             function->mask = Array(@[@1, @1, @(length), @(length)], MLMultiArrayDataTypeFloat16);
@@ -318,6 +344,9 @@ private:
     MLComputeUnits units_ = MLComputeUnitsCPUAndNeuralEngine;
     bool explicit_units_ = false;
     bool checked_ = false;
+#if TARGET_OS_IOS && !TARGET_OS_SIMULATOR && !TARGET_OS_MACCATALYST
+    bool declared_program_ = false;
+#endif
     std::vector<int> lengths_;
     std::map<int, std::unique_ptr<CharLmFunction>> functions_;
     std::unique_ptr<_Float16[]> output_;
@@ -364,11 +393,16 @@ void CharLmPredict(CharLmCoreMlModel& model, const std::vector<uint32_t>& tokens
         }
     }
     NSError* error = nil;
+    lmCheckCancelled();
     lmCount(NC_LM_GRAPHS);
     lmCount(NC_LM_INPUT_ROWS, tokens.size());
     const auto graphStart = lmStart();
+    const auto submitted = lmTraceTime();
     id<MLFeatureProvider> output = [f.model predictionFromFeatures:f.input options:f.options error:&error];
+    lmInterval("graph", submitted, length);
+    lmBarrier(3);
     lmElapsed(NC_LM_GRAPH_NS, graphStart);
+    lmCheckCancelled();
     if (!output)
         throw std::runtime_error(std::string("character LM run failed: ") +
             (error ? error.localizedDescription.UTF8String : "unknown error"));
@@ -397,6 +431,7 @@ std::vector<Ort::Value> CharLmRun(CharLmHandle& h, const std::vector<int64_t>& i
     const std::vector<int64_t>& positions, const std::vector<int32_t>& mask,
     int64_t past_length, std::vector<Ort::Value>* past, bool /*want_presents*/,
     Ort::RunOptions& options, const std::vector<uint8_t>* read) {
+    lmCheckCancelled();
     lmCount(NC_LM_RUNS);
     if (options.Terminated()) throw std::runtime_error("character LM deadline passed");
     const size_t n = ids.size();
@@ -454,9 +489,14 @@ std::vector<Ort::Value> CharLmRun(CharLmHandle& h, const std::vector<int64_t>& i
     auto key = [](int32_t node, uint32_t packed) {
         return (static_cast<uint64_t>(static_cast<uint32_t>(node + 1)) << 32) | packed;
     };
+    lmBarrier(1);
     const auto lockStart = lmStart();
+    const auto waiting = lmTraceTime();
     std::lock_guard<std::mutex> lock(model.mutex());
+    lmInterval("model_lock", waiting, n);
+    lmBarrier(2);
     lmElapsed(NC_LM_LOCK_NS, lockStart);
+    lmCheckCancelled();
     for (size_t begin = 0; begin < n;) {
         tokens.clear();
         parents.clear();

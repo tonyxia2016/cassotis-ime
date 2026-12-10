@@ -15,6 +15,22 @@
 #include "nc_lm_metrics.inc"
 
 namespace {
+// A synchronous caller owns this flag for the entire scope. Pascal writes it
+// with InterlockedExchange. The cancelling thread never needs either model lock.
+#ifdef CASSOTIS_LM_TEST_BARRIERS
+using LmBarrier = void (*)(int);
+LmBarrier lmBarrierHook = nullptr;
+inline void lmBarrier(int point) { if (lmBarrierHook) lmBarrierHook(point); }
+#else
+inline void lmBarrier(int) {}
+#endif
+thread_local const int32_t* lmCancelFlag = nullptr;
+struct LmCancelled {};
+inline bool lmCancelled() {
+    return lmCancelFlag && __atomic_load_n(lmCancelFlag, __ATOMIC_ACQUIRE) != 0;
+}
+inline void lmCheckCancelled() { if (lmCancelled()) throw LmCancelled{}; }
+
 static_assert(sizeof(char16_t) == 2, "Character LM text ABI uses UTF-16");
 
 constexpr int64_t kCharLmBos = 0;
@@ -252,6 +268,19 @@ struct CharLmHandle {
     CharLmKeys scratch;
 };
 
+// A beam search can replace the correction chain before its final graph.
+// Restore an empty, coherent chain on cancellation while the handle is locked.
+struct CorrectionCancelCleanup {
+    CharLmHandle& h;
+    ~CorrectionCancelCleanup() {
+        if (!lmCancelled()) return;
+        h.correction.Truncate(0);
+        h.correction_chain.clear();
+        h.correction_waiting.clear();
+        h.correction_settled = h.correction_waiting_rows = 0;
+    }
+};
+
 // Sessions by model path, so the shared LM and the repair host load one copy of
 // a model they both use. Guarded by InitializationMutex().
 #ifdef NC_CHAR_LM_COREML
@@ -339,6 +368,7 @@ std::vector<Ort::Value> CharLmRun(CharLmHandle& h, const std::vector<int64_t>& i
     const std::vector<int64_t>& positions, const std::vector<int32_t>& mask,
     int64_t past_length, std::vector<Ort::Value>* past, bool want_presents,
     Ort::RunOptions& options, const std::vector<uint8_t>* /*read*/ = nullptr) {
+    lmCheckCancelled();
     lmCount(NC_LM_RUNS);
     auto memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
     const int64_t n = static_cast<int64_t>(ids.size());
@@ -366,12 +396,17 @@ std::vector<Ort::Value> CharLmRun(CharLmHandle& h, const std::vector<int64_t>& i
     std::vector<const char*> output_names{h.output_names[0].c_str()};
     if (want_presents)
         for (size_t i = 1; i < h.output_names.size(); ++i) output_names.push_back(h.output_names[i].c_str());
+    lmCheckCancelled();
     lmCount(NC_LM_GRAPHS);
     lmCount(NC_LM_INPUT_ROWS, n);
     const auto started = lmStart();
+    const auto submitted = lmTraceTime();
     auto outputs = h.session->Run(options, input_names.data(), inputs.data(), inputs.size(),
         output_names.data(), output_names.size());
+    lmInterval("graph", submitted, n);
+    lmBarrier(3);
     lmElapsed(NC_LM_GRAPH_NS, started);
+    lmCheckCancelled();
     return outputs;
 }
 
@@ -435,6 +470,7 @@ int CharLmScore(CharLmHandle& h, const char16_t* context, const char16_t* const*
     // nodes are settled, and once it has been cut down to the tokens the call
     // uses because it had no room for the new ones.
     for (bool cut = false;;) {
+        lmCheckCancelled();
         const int32_t kept = static_cast<int32_t>(memo.nodes.size());
         // The call's tokens that the memo lacks, numbered after the kept ones.
         std::vector<CharLmMemo::Node> fresh;
@@ -612,6 +648,10 @@ int CharLmScore(CharLmHandle& h, const char16_t* context, const char16_t* const*
             }
         }
 
+        // Fresh score nodes stay local until the complete graph returns. A
+        // cancelled continuation uses its own scratch keys. Both paths can
+        // preserve the valid memo from earlier keystrokes.
+        lmCheckCancelled();
         if (store && !fresh.empty()) {
             // The new nodes join the memo; their keys and values wait in the outputs.
             try {
@@ -658,6 +698,7 @@ int CharLmContinue(CharLmHandle& h, const char16_t* context, const char16_t* pre
     for (size_t i = 0; i < every.size(); ++i) every[i] = i;
     keys.Append(outputs, ids.size(), every);
     for (int step = 0; step < max_chars; ++step) {
+        lmCheckCancelled();
         const float* row = outputs[0].GetTensorData<float>() +
             static_cast<size_t>(outputs[0].GetTensorTypeAndShapeInfo().GetShape()[1] - 1) *
             static_cast<size_t>(h.vocab_size);
@@ -727,6 +768,7 @@ int CharLmCorrect(CharLmHandle& h, const char16_t* context, const char16_t* draf
     // context and the syllables so far), so only the rest is run; a token's
     // numbers are the same either way. The rows from the last prompt token on
     // are needed below and always run.
+    CorrectionCancelCleanup cleanup{h};
     CharLmKeys& keys = h.correction;
     const size_t needed = static_cast<size_t>(total) + static_cast<size_t>(width) * n;
     if (keys.capacity() < needed) {
@@ -911,6 +953,7 @@ int CharLmCorrect(CharLmHandle& h, const char16_t* context, const char16_t* draf
         return true;
     };
     for (size_t t = first + 1; t < n && !beams.empty(); ++t) {
+        lmCheckCancelled();
         if (rejoined(t - 1)) {
             // Nodes per path: its last character (position t - 1), then the draft
             // up to position n - 2; node k predicts position t + k.
@@ -1049,6 +1092,15 @@ extern "C" CASSOTIS_EXPORT void* nc_lm_create(
     return nullptr;
 }
 
+#ifdef CASSOTIS_LM_TEST_BARRIERS
+extern "C" CASSOTIS_EXPORT void nc_lm_test_barrier(LmBarrier hook) { lmBarrierHook = hook; }
+#endif
+extern "C" CASSOTIS_EXPORT const int32_t* nc_lm_bind_cancel_v1(const int32_t* flag) {
+    const int32_t* previous = lmCancelFlag;
+    lmCancelFlag = flag;
+    return previous;
+}
+
 extern "C" CASSOTIS_EXPORT void nc_lm_destroy(void* handle) {
     FloatingPointMaskGuard fp;
     delete static_cast<CharLmHandle*>(handle);
@@ -1071,12 +1123,14 @@ extern "C" CASSOTIS_EXPORT int nc_lm_score(void* handle, const char16_t* context
         auto& h = *static_cast<CharLmHandle*>(handle);
         std::unique_lock<std::mutex> lock(h.mutex, std::try_to_lock);
         if (!lock.owns_lock()) return -1;
+        lmCheckCancelled();
         FloatingPointMaskGuard fp;
         Ort::RunOptions options;
         CharLmDeadline deadline(options, timeout_ms);
         const size_t node_limit = max_nodes > 0 ? static_cast<size_t>(max_nodes) : kCharLmMaxNodes;
         return CharLmScore(h, context ? context : u"", texts, count, min_count, node_limit, out_logp, options);
-    } catch (const std::exception& e) { SetError(error, capacity, ErrorText(e.what())); }
+    } catch (const LmCancelled&) { return -2; }
+    catch (const std::exception& e) { SetError(error, capacity, ErrorText(e.what())); }
     catch (...) { SetError(error, capacity, "character LM scoring failed"); }
     return -1;
 }
@@ -1100,13 +1154,15 @@ extern "C" CASSOTIS_EXPORT int nc_lm_score_next(void* handle, const char16_t* co
         auto& h = *static_cast<CharLmHandle*>(handle);
         std::unique_lock<std::mutex> lock(h.mutex, std::try_to_lock);
         if (!lock.owns_lock()) return -1;
+        lmCheckCancelled();
         FloatingPointMaskGuard fp;
         Ort::RunOptions options;
         CharLmDeadline deadline(options, timeout_ms);
         const size_t node_limit = max_nodes > 0 ? static_cast<size_t>(max_nodes) : kCharLmMaxNodes;
         return CharLmScore(h, context ? context : u"", texts, count, min_count, node_limit, out_logp, options,
             next_indices, next_count, next_count > 0 ? top_k : 0, out_next_code_points, out_next_logp);
-    } catch (const std::exception& e) { SetError(error, capacity, ErrorText(e.what())); }
+    } catch (const LmCancelled&) { return -2; }
+    catch (const std::exception& e) { SetError(error, capacity, ErrorText(e.what())); }
     catch (...) { SetError(error, capacity, "character LM scoring failed"); }
     return -1;
 }
@@ -1132,6 +1188,7 @@ extern "C" CASSOTIS_EXPORT int nc_lm_score_next_query(void* handle, const char16
         auto& h = *static_cast<CharLmHandle*>(handle);
         std::unique_lock<std::mutex> lock(h.mutex, std::try_to_lock);
         if (!lock.owns_lock()) return -1;
+        lmCheckCancelled();
         FloatingPointMaskGuard fp;
         Ort::RunOptions options;
         CharLmDeadline deadline(options, timeout_ms);
@@ -1139,7 +1196,8 @@ extern "C" CASSOTIS_EXPORT int nc_lm_score_next_query(void* handle, const char16
         return CharLmScore(h, context ? context : u"", texts, count, min_count, node_limit, out_logp, options,
             next_indices, next_count, 0, nullptr, nullptr, next_count > 0 ? query_count : 0,
             query_code_points, out_query_logp);
-    } catch (const std::exception& e) { SetError(error, capacity, e.what()); }
+    } catch (const LmCancelled&) { return -2; }
+    catch (const std::exception& e) { SetError(error, capacity, e.what()); }
     catch (...) { SetError(error, capacity, "character LM scoring failed"); }
     return -1;
 }
@@ -1159,6 +1217,7 @@ static int CharLmContinueApi(void* handle, const char16_t* context,
         auto& h = *static_cast<CharLmHandle*>(handle);
         std::unique_lock<std::mutex> lock(h.mutex, std::try_to_lock);
         if (!lock.owns_lock()) return -1;
+        lmCheckCancelled();
         FloatingPointMaskGuard fp;
         Ort::RunOptions options;
         CharLmDeadline deadline(options, timeout_ms);
@@ -1166,11 +1225,13 @@ static int CharLmContinueApi(void* handle, const char16_t* context,
         std::vector<float> logps;
         const int produced = CharLmContinue(h, context ? context : u"", prefix, max_chars, min_probability, text, logps, options);
         if (produced < 0) return -1;
+        lmCheckCancelled();
         std::copy(text.begin(), text.end(), out_text);
         out_text[text.size()] = u'\0';
         std::copy(logps.begin(), logps.end(), out_logp);
         return produced;
-    } catch (const std::exception& e) { SetError(error, capacity, ErrorText(e.what())); }
+    } catch (const LmCancelled&) { return -2; }
+    catch (const std::exception& e) { SetError(error, capacity, ErrorText(e.what())); }
     catch (...) { SetError(error, capacity, "character LM continuation failed"); }
     return -1;
 }
@@ -1213,6 +1274,7 @@ extern "C" CASSOTIS_EXPORT int nc_lm_correct(void* handle, const char16_t* conte
         }
         std::unique_lock<std::mutex> lock(h.mutex, std::try_to_lock);
         if (!lock.owns_lock()) return -1;
+        lmCheckCancelled();
         FloatingPointMaskGuard fp;
         Ort::RunOptions options;
         CharLmDeadline deadline(options, timeout_ms);
@@ -1221,11 +1283,13 @@ extern "C" CASSOTIS_EXPORT int nc_lm_correct(void* handle, const char16_t* conte
         const int result = CharLmCorrect(h, context ? context : u"", draft, allowed, width, text, gain, options);
         if (result != 1) return result;
         if (static_cast<int>(text.size()) + 1 > out_capacity) return -1;
+        lmCheckCancelled();
         std::copy(text.begin(), text.end(), out_text);
         out_text[text.size()] = u'\0';
         *out_gain = gain;
         return 1;
-    } catch (const std::exception& e) { SetError(error, capacity, ErrorText(e.what())); }
+    } catch (const LmCancelled&) { return -2; }
+    catch (const std::exception& e) { SetError(error, capacity, ErrorText(e.what())); }
     catch (...) { SetError(error, capacity, "character LM correction failed"); }
     return -1;
 }
@@ -1267,6 +1331,7 @@ extern "C" CASSOTIS_EXPORT int nc_lm_correct_with(void* handle, const char16_t* 
         }
         std::unique_lock<std::mutex> lock(h.mutex, std::try_to_lock);
         if (!lock.owns_lock()) return -1;
+        lmCheckCancelled();
         FloatingPointMaskGuard fp;
         Ort::RunOptions options;
         CharLmDeadline deadline(options, timeout_ms);
@@ -1281,11 +1346,13 @@ extern "C" CASSOTIS_EXPORT int nc_lm_correct_with(void* handle, const char16_t* 
                 : std::numeric_limits<float>::quiet_NaN();
         if (result != 1) return result;
         if (static_cast<int>(text.size()) + 1 > out_capacity) return -1;
+        lmCheckCancelled();
         std::copy(text.begin(), text.end(), out_text);
         out_text[text.size()] = u'\0';
         *out_gain = gain;
         return 1;
-    } catch (const std::exception& e) { SetError(error, capacity, e.what()); }
+    } catch (const LmCancelled&) { return -2; }
+    catch (const std::exception& e) { SetError(error, capacity, e.what()); }
     catch (...) { SetError(error, capacity, "character LM correction failed"); }
     return -1;
 }

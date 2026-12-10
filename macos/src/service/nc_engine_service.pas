@@ -17,7 +17,7 @@ uses
     nc_lm_repair_host, nc_char_lm_host,
     nc_pinyin_input_diagnostics,
     nc_local_completion_host,
-    nc_char_lm, nc_one_key_rerank_host;
+    nc_char_lm, nc_one_key_rerank_host, nc_lm_work, nc_lm_trace;
 
 const
     c_engine_error_unknown_context = 1;
@@ -42,13 +42,14 @@ type
         FCharLmHost: TncCharLmHost;
         // 1 while a poll reruns candidates with the character LM (atomic).
         FCharLmPassRunning: Integer;
-        // 1 once a key has cut that pass short (InterruptCharLmPass; atomic).
-        FCharLmPassInterrupted: Integer;
+        // Registration, the latched edit and the transition to running share this lock.
+        FPollLock: TRTLCriticalSection;
+        FPollJob: IncLmJob;
+        FRetryPoll: Boolean;
+        FPollTrace: TncLmTraceId;
         // While ProcessKey runs a key with the model held back (char_lm_deferred):
         // the key's Tab completion tasks then wait for the poll that ranks with it.
         FDeferringKey: Boolean;
-        // The next poll answers at once (SkipNextPoll).
-        FSkipNextPoll: Boolean;
         FLocalCompletionHost: TncLocalCompletionHost;
         FCharLm: IncCharLm;
         FOneKeyRerankHost: TncOneKeyRerankHost;
@@ -57,6 +58,7 @@ type
         procedure Initialize(const dictionary_path: string;
             const traditional_dictionary_path: string;
             const user_dictionary_path: string);
+        procedure InvalidateWork(const context: TncEngineContext);
         function PrepareContext(const context_id: QWord;
             const generation_id: QWord; out context: TncEngineContext): Cardinal;
         procedure ApplyStateToConfig(const state: TncEngineState;
@@ -137,10 +139,11 @@ type
           character LM (char_lm_deferred) skips the model calls it has not
           made yet and returns soon; a key waiting behind it starts sooner. }
         function InterruptCharLmPass: Boolean;
-        { On the serving thread, before a poll: answer it at once with nothing
-          new. The socket server calls it when a letter or backspace already
-          waits behind the poll, which that key would make stale anyway. }
-        procedure SkipNextPoll;
+        // Register before dispatch so an arriving edit can interrupt this
+        // poll even before its model pass starts. A foreign edit requests a retry.
+        function RegisterPoll: QWord;
+        procedure EndPoll(ticket: QWord);
+        function InterruptPoll(ticket: QWord; other_context: Boolean): Boolean;
         function DictionaryReady: Boolean;
         function UserDictionaryReady: Boolean;
         function RemoveUserCandidate(const context_id: QWord;
@@ -152,7 +155,7 @@ type
 implementation
 
 uses
-    nc_lm_trace, nc_custom_phrases,
+    nc_custom_phrases,
     SysUtils,
     nc_config,
     nc_platform_compat,
@@ -197,6 +200,7 @@ var
     runtime_directory: string;
     char_lm_host: TncCharLmHost;
 begin
+    InitCriticalSection(FPollLock);
     if nc_lm_tracing then FTraceService := nc_lm_next_id;
     FContexts := TncEngineContextRegistry.Create;
     FEngine := nil;
@@ -346,6 +350,8 @@ begin
     FCharLmHost := nil;
     FStateStore.Free;
     FContexts.Free;
+    FPollJob := nil;
+    DoneCriticalSection(FPollLock);
     inherited Destroy;
 end;
 
@@ -461,12 +467,26 @@ begin
     FConfig := engine_config;
 end;
 
+procedure TncEngineService.InvalidateWork(const context: TncEngineContext);
+begin
+    if context = nil then Exit;
+    if (FLocalCompletionHost <> nil) and (context.TabSequence <> 0) then
+        FLocalCompletionHost.Invalidate(context.InstanceId);
+    if (FOneKeyRerankHost <> nil) and (context.OneKeySequence <> 0) then
+        FOneKeyRerankHost.Invalidate(context.InstanceId);
+    context.TabSequence := 0;
+    context.OneKeySequence := 0;
+    context.LongCompletionPending := False;
+    context.OneKeyRerankPending := False;
+end;
+
 function TncEngineService.PrepareContext(const context_id: QWord;
     const generation_id: QWord; out context: TncEngineContext): Cardinal;
 begin
     context := FContexts.Find(context_id);
     if context = nil then
         Exit(c_engine_error_unknown_context);
+    if generation_id > context.Generation then InvalidateWork(context);
     if not context.AdvanceGeneration(generation_id) then
         Exit(c_engine_error_stale_generation);
     Result := 0;
@@ -749,6 +769,10 @@ var
     task: TncLocalCompletionTask;
 begin
     Result := False;
+    if (context <> nil) and (context.TabSequence <> 0) and (FLocalCompletionHost <> nil) then begin
+        FLocalCompletionHost.Invalidate(context.InstanceId);
+        context.TabSequence := 0;
+    end;
     if (context = nil) or (FEngine = nil) or
         (FLocalCompletionHost = nil) or (not context.Active) or
         (context.Composition = '') then
@@ -765,13 +789,21 @@ begin
         task.trace := nc_lm_trace_id(FTraceService, context.Id, context.InstanceId, context.Generation, context.TraceKey, lm_tab);
         nc_lm_event(task.trace, 'queue');
     end;
+    if nc_lm_tracing then context.TabSequence := task.trace.task_seq
+    else context.TabSequence := nc_lm_next_id;
+    task.job := nc_lm_job(context.InstanceId, context.TabSequence, task.trace);
     Result := FLocalCompletionHost.Enqueue(task);
+    if not Result then context.TabSequence := 0;
 end;
 
 function TncEngineService.QueueOneKeyRerank(const context: TncEngineContext): Boolean;
 var task: TncOneKeyRerankTask;
 begin
     Result := False;
+    if (context <> nil) and (context.OneKeySequence <> 0) and (FOneKeyRerankHost <> nil) then begin
+        FOneKeyRerankHost.Invalidate(context.InstanceId);
+        context.OneKeySequence := 0;
+    end;
     if (context = nil) or (FEngine = nil) or (FOneKeyRerankHost = nil) or
         not context.Active or (context.Composition = '') then Exit;
     task := Default(TncOneKeyRerankTask);
@@ -785,7 +817,11 @@ begin
         task.trace := nc_lm_trace_id(FTraceService, context.Id, context.InstanceId, context.Generation, context.TraceKey, lm_one_key);
         nc_lm_event(task.trace, 'queue');
     end;
+    if nc_lm_tracing then context.OneKeySequence := task.trace.task_seq
+    else context.OneKeySequence := nc_lm_next_id;
+    task.job := nc_lm_job(context.InstanceId, context.OneKeySequence, task.trace);
     Result := FOneKeyRerankHost.Enqueue(task);
+    if not Result then context.OneKeySequence := 0;
 end;
 
 function TncEngineService.RemoveCandidate(const context: TncEngineContext;
@@ -843,6 +879,7 @@ begin
         FEngine.Reset;
         FLoadedContextId := c_invalid_context_id;
     end;
+    InvalidateWork(FContexts.Find(context_id));
     Result := FContexts.Remove(context_id);
 end;
 
@@ -854,6 +891,7 @@ begin
     Result := PrepareContext(context_id, generation_id, context) = 0;
     if not Result then
         Exit;
+    InvalidateWork(context);
     context.ClearModifierShortcut;
     context.ClearComposition;
     if FLoadedContextId = context_id then
@@ -879,6 +917,7 @@ begin
         Result := ActivateContext(context)
     else
     begin
+        InvalidateWork(context);
         context.ClearModifierShortcut;
         context.ClearComposition;
         if FLoadedContextId = context_id then
@@ -928,7 +967,10 @@ begin
         po_choose:
             begin
                 context.Prediction.Choose(action, Result);
-                if Result.handled then context.AdvanceGeneration(generation_id);
+                if Result.handled then begin
+                    if generation_id > context.Generation then InvalidateWork(context);
+                    context.AdvanceGeneration(generation_id);
+                end;
             end;
         po_observe:
             begin
@@ -1029,6 +1071,8 @@ begin
     if previous_state.prediction_enabled <> state.prediction_enabled then FContexts.ClearPredictions;
     if clear_compositions then
     begin
+        if FLocalCompletionHost <> nil then FLocalCompletionHost.Clear;
+        if FOneKeyRerankHost <> nil then FOneKeyRerankHost.Clear;
         FContexts.ClearCompositions;
         FLoadedContextId := c_invalid_context_id;
     end;
@@ -1055,6 +1099,8 @@ begin
     Result := (FEngine <> nil) and FEngine.clear_user_dictionary;
     if not Result then
         Exit;
+    if FLocalCompletionHost <> nil then FLocalCompletionHost.Clear;
+    if FOneKeyRerankHost <> nil then FOneKeyRerankHost.Clear;
     FContexts.ClearCompositions;
     FLoadedContextId := c_invalid_context_id;
     FEngine.end_document;
@@ -1096,19 +1142,51 @@ begin
         FLmRepairHost.set_suspended(value);
 end;
 
-procedure TncEngineService.SkipNextPoll;
+function TncEngineService.RegisterPoll: QWord;
 begin
-    FSkipNextPoll := True;
+    Result := nc_lm_next_id;
+    EnterCriticalSection(FPollLock);
+    try
+        FPollJob := nc_lm_job(0, Result);
+        FPollTrace := Default(TncLmTraceId);
+        FRetryPoll := False;
+    finally LeaveCriticalSection(FPollLock); end;
+end;
+
+procedure TncEngineService.EndPoll(ticket: QWord);
+begin
+    EnterCriticalSection(FPollLock);
+    try
+        if (FPollJob <> nil) and (FPollJob.Sequence = ticket) then FPollJob := nil;
+    finally LeaveCriticalSection(FPollLock); end;
+end;
+
+function TncEngineService.InterruptPoll(ticket: QWord; other_context: Boolean): Boolean;
+begin
+    Result := False;
+    EnterCriticalSection(FPollLock);
+    try
+        if (FPollJob = nil) or (FPollJob.Sequence <> ticket) then Exit;
+        FPollJob.Cancel;
+        FRetryPoll := other_context;
+        Result := FCharLmPassRunning <> 0;
+        if Result then begin
+            if nc_lm_tracing then nc_lm_event(FPollTrace, 'invalidated');
+            SuspendCharLm(True);
+        end;
+    finally LeaveCriticalSection(FPollLock); end;
 end;
 
 function TncEngineService.InterruptCharLmPass: Boolean;
 begin
-    Result := InterlockedCompareExchange(FCharLmPassRunning, 0, 0) = 1;
-    if Result then
-    begin
-        InterlockedExchange(FCharLmPassInterrupted, 1);
-        SuspendCharLm(True);
-    end;
+    EnterCriticalSection(FPollLock);
+    try
+        Result := (FPollJob <> nil) and (FCharLmPassRunning <> 0);
+        if Result then begin
+            FPollJob.Cancel;
+            SuspendCharLm(True);
+        end;
+    finally LeaveCriticalSection(FPollLock); end;
 end;
 
 { With char_lm_deferred a key runs as if the character LM had not loaded yet:
@@ -1361,16 +1439,14 @@ var
     context: TncEngineContext;
     finished: TncLocalCompletionFinished;
     one_key: TncOneKeyRerankFinished;
-    delivered: Boolean;
+    delivered, temporary_ticket, retry: Boolean;
+    job: IncLmJob;
+    previous_flag: PLongInt;
+    outcome: TncLmOutcome;
     queue_completion: Boolean;
     previous: TncRerankedViewport;
 begin
     nc_initialize_engine_result(Result);
-    if FSkipNextPoll then
-    begin
-        FSkipNextPoll := False;
-        Exit;
-    end;
     context := FContexts.Find(context_id);
     if (context = nil) or (context.Generation <> generation_id) or
         not context.Active then Exit;
@@ -1393,40 +1469,51 @@ begin
     queue_completion := False;
     if context.LearnedCandidatesInvalid then
     begin
+        InvalidateWork(context);
         if not ActivateContext(context) then Exit;
         delivered := True;
     end;
-    if (FLocalCompletionHost <> nil) and
-        FLocalCompletionHost.TryPopFinishedFor(context_id, finished) and
-        (finished.task.context_instance_id = context.InstanceId) and
-        (finished.task.generation_id = generation_id) then
+    if context.LongCompletionPending and (FLocalCompletionHost <> nil) and
+        FLocalCompletionHost.TryPopFinishedFor(context.InstanceId, context.TabSequence, finished, outcome) then
     begin
         context.LongCompletionPending := False;
+        context.TabSequence := 0;
         if not ActivateContext(context) then Exit;
-        if finished.accepted then
+        if (outcome = lm_success) and (finished.task.generation_id = generation_id) then
             FEngine.apply_long_neural_completion(finished.task.request, finished.completion_result);
         delivered := True;
     end;
-    if (FOneKeyRerankHost <> nil) and
-        FOneKeyRerankHost.TryPopFinishedFor(context_id, one_key) and
-        (one_key.task.context_instance_id = context.InstanceId) and
-        (one_key.task.generation_id = generation_id) then
+    if context.OneKeyRerankPending and (FOneKeyRerankHost <> nil) and
+        FOneKeyRerankHost.TryPopFinishedFor(context.InstanceId, context.OneKeySequence, one_key, outcome) then
     begin
         context.OneKeyRerankPending := False;
+        context.OneKeySequence := 0;
         if not ActivateContext(context) then Exit;
-        if one_key.changed then FEngine.apply_one_key_rerank(one_key.task.request, one_key.chosen);
+        if (outcome = lm_success) and (one_key.task.generation_id = generation_id) then FEngine.apply_one_key_rerank(one_key.task.request, one_key.chosen);
         delivered := True;
     end;
     if context.CharLmRerankPending then
     begin
         context.CharLmRerankPending := False;
         if not ActivateContext(context) then Exit;
-        SuspendCharLm(False);
-        InterlockedExchange(FCharLmPassInterrupted, 0);
-        InterlockedExchange(FCharLmPassRunning, 1);
+        EnterCriticalSection(FPollLock);
+        try
+            // The embedded batch client uses the original unticketed poll ABI.
+            temporary_ticket := FPollJob = nil;
+            if temporary_ticket then begin
+                FPollJob := nc_lm_job(0, nc_lm_next_id);
+                FRetryPoll := False;
+            end;
+            job := FPollJob;
+            if nc_lm_tracing then FPollTrace := nc_lm_current;
+            FCharLmPassRunning := 1;
+            SuspendCharLm(False);
+        finally LeaveCriticalSection(FPollLock); end;
+        previous_flag := nc_lm_flag;
+        if nc_lm_cancel_foreground then nc_lm_flag := job.Flag;
         try
             try
-                if FEngine.rebuild_candidates_for_char_lm then
+                if (InterlockedCompareExchange(job.Flag^,0,0) = 0) and FEngine.rebuild_candidates_for_char_lm then
                     delivered := True;
             except
                 // As ProcessKey reports a failed lookup.
@@ -1438,13 +1525,27 @@ begin
                 end;
             end;
         finally
-            InterlockedExchange(FCharLmPassRunning, 0);
-            SuspendCharLm(False);
+            nc_lm_flag := previous_flag;
+            EnterCriticalSection(FPollLock);
+            try
+                FCharLmPassRunning := 0;
+                queue_completion := InterlockedCompareExchange(job.Flag^,0,0) = 0;
+                retry := not queue_completion and FRetryPoll;
+                if temporary_ticket then FPollJob := nil;
+                SuspendCharLm(False);
+            finally LeaveCriticalSection(FPollLock); end;
         end;
         // The model has ranked: now the key's Tab completion and its rerank, which
         // ProcessKey held back. Not after a newer key cut the pass short, since
         // that key's own poll queues them.
-        queue_completion := InterlockedCompareExchange(FCharLmPassInterrupted, 0, 0) = 0;
+        if retry then begin
+            // A different peer preempted useful work. Keep this client's
+            // displayed snapshot and let its next poll retry its own generation.
+            context.CharLmRerankPending := True;
+            Result.async_pending := True;
+            Exit;
+        end;
+        if not queue_completion then Exit;
     end;
     if not delivered then
     begin
@@ -1454,6 +1555,9 @@ begin
         begin
             context.LongCompletionPending := QueueLongNeuralCompletion(context);
             context.OneKeyRerankPending := QueueOneKeyRerank(context);
+            Result.handled := True;
+            PopulateResult(context, Result);
+            Result.async_pending := context.LongCompletionPending or context.OneKeyRerankPending;
         end;
         Exit;
     end;
@@ -1717,6 +1821,8 @@ end;
 
 procedure TncEngineService.ClearContexts;
 begin
+    if FLocalCompletionHost <> nil then FLocalCompletionHost.Clear;
+    if FOneKeyRerankHost <> nil then FOneKeyRerankHost.Clear;
     FContexts.Clear;
     FEngine.end_document;
     FEngine.Reset;

@@ -20,7 +20,8 @@ final class EngineThread {
   private var jobs: [DispatchWorkItem] = []
   private var idle: DispatchWorkItem?
   private var later: [DispatchWorkItem] = []
-  private var idleRunning = false
+  private var idleTicket: UInt64 = 0
+  private var inputVersion: UInt64 = 0
   private var idleInterrupted = false
   private var thread: Thread?
 
@@ -40,15 +41,37 @@ final class EngineThread {
   func run(interruptsPoll: Bool = false, _ job: @escaping () -> Void) {
     condition.lock()
     jobs.append(DispatchWorkItem(block: job))
-    let interrupt = interruptsPoll && idleRunning && !idleInterrupted
+    let ticket = idleTicket
+    let interrupt = interruptsPoll && ticket != 0 && !idleInterrupted
     if interrupt { idleInterrupted = true }
     condition.signal()
     condition.unlock()
-    if interrupt { EngineBridge.interrupt() }
+    if interrupt { EngineBridge.interruptPoll(ticket) }
   }
 
-  func runWhenIdle(_ job: @escaping () -> Void) {
+  func nextInput() -> UInt64 {
     condition.lock()
+    defer { condition.unlock() }
+    inputVersion &+= 1
+    idle = nil
+    return inputVersion
+  }
+
+  func invalidateInput(_ version: UInt64) {
+    condition.lock()
+    if inputVersion == version { inputVersion &+= 1; idle = nil }
+    condition.unlock()
+  }
+
+  func isCurrent(_ version: UInt64) -> Bool {
+    condition.lock()
+    defer { condition.unlock() }
+    return inputVersion == version
+  }
+
+  func runWhenIdle(_ version: UInt64, _ job: @escaping () -> Void) {
+    condition.lock()
+    guard inputVersion == version else { condition.unlock(); return }
     idle = DispatchWorkItem(block: job)
     condition.signal()
     condition.unlock()
@@ -89,7 +112,7 @@ final class EngineThread {
         job = poll
         idle = nil
         isIdle = true
-        idleRunning = true
+        idleTicket = EngineBridge.beginPoll()
         idleInterrupted = false
       } else {
         job = later.removeFirst()
@@ -98,7 +121,8 @@ final class EngineThread {
       autoreleasepool { job.perform() }
       if isIdle {
         condition.lock()
-        idleRunning = false
+        EngineBridge.endPoll(idleTicket)
+        idleTicket = 0
         condition.unlock()
       }
     }
@@ -271,6 +295,7 @@ class CommandKeyboardController: UIInputViewController {
   }
 
   func abandonPrediction() {
+    Self.thread.invalidateInput(pollVersion)
     sample = nil
     hidePrediction()
     predictionEpoch &+= 1
@@ -302,6 +327,7 @@ class CommandKeyboardController: UIInputViewController {
   @discardableResult
   private func beginPredictionInput() -> UInt64 {
     sample = nil
+    pollVersion = Self.thread.nextInput()
     inputSequence &+= 1
     hidePrediction()
     if Self.predictionEnabled != false && preedit.isEmpty && speculations.isEmpty {
@@ -489,6 +515,7 @@ class CommandKeyboardController: UIInputViewController {
       let body = predictionField?.committed, positionMatches(body) else { abandonPrediction(); return }
     let item = shownCandidates[index], token = lastResult.predictionToken, revision = lastResult.revision
     let epoch = predictionEpoch
+    pollVersion = Self.thread.nextInput()
     inputSequence &+= 1
     let sequence = inputSequence
     if measuring { predictionTapTime = ProcessInfo.processInfo.systemUptime }
@@ -693,6 +720,7 @@ class CommandKeyboardController: UIInputViewController {
   func pressText(_ text: String) {
     if deferForChoice({ self.pressText(text) }) { return }
     let sequence = beginPredictionInput()
+    let version = pollVersion
     // A pinyin letter edits the composition; punctuation commits.
     let edits = text.count == 1 && text.unicodeScalars.allSatisfy {
       ("a"..."z").contains($0) || $0 == "'"
@@ -724,7 +752,7 @@ class CommandKeyboardController: UIInputViewController {
         }
         if measure { self.recordRelease(sentAt, sequence: sequence) }
       }
-      if result.pending { self.pollWhenIdle() }
+      if result.pending { self.pollWhenIdle(version) }
     }
   }
 
@@ -754,6 +782,7 @@ class CommandKeyboardController: UIInputViewController {
   func pressSpecial(_ code: UInt16, fallback: String?, otherwise: (() -> Void)? = nil) {
     if deferForChoice({ self.pressSpecial(code, fallback: fallback, otherwise: otherwise) }) { return }
     let sequence = beginPredictionInput()
+    let version = pollVersion
     if measuring && code == 5 { predictionTapTime = ProcessInfo.processInfo.systemUptime }
     let context = contextForKey()
     withEngine(interruptsPoll: code == 1) {  // 1: backspace
@@ -772,7 +801,7 @@ class CommandKeyboardController: UIInputViewController {
           }
         }
       }
-      if result.pending { self.pollWhenIdle() }
+      if result.pending { self.pollWhenIdle(version) }
     }
   }
 
@@ -893,14 +922,15 @@ class CommandKeyboardController: UIInputViewController {
   /// A poll a key interrupted is dropped: that key's own result follows. A poll
   /// answers for the engine's latest key, and a letter taken at touch-down may be
   /// ahead of the screen, so only a result for what is drawn (same query) applies.
-  private func pollWhenIdle(attempt: Int = 0) {
-    Self.thread.runWhenIdle { [weak self] in
+  private func pollWhenIdle(_ version: UInt64, attempt: Int = 0) {
+    Self.thread.runWhenIdle(version) { [weak self] in
+      guard Self.thread.isCurrent(version) else { return }
       let result = Self.engine.poll()
       guard !Self.thread.idleWasInterrupted() else { return }
       DispatchQueue.main.async {
-        guard let self else { return }
+        guard let self, self.pollVersion == version, Self.thread.isCurrent(version) else { return }
         guard result.handled else {
-          if self.lastResult.pending { self.pollAgain(attempt) }  // nothing new yet
+          if self.lastResult.pending { self.pollAgain(version, attempt) }  // nothing new yet
           return
         }
         guard !self.showingPrediction, self.pendingChoice == 0, result.query == self.lastResult.query else {
@@ -910,7 +940,7 @@ class CommandKeyboardController: UIInputViewController {
         if self.measuring { self.measuredPollSequence = self.inputSequence }
         self.pollsApplied += 1
         self.apply(result)
-        if result.pending { self.pollAgain(attempt) }
+        if result.pending { self.pollAgain(version, attempt) }
       }
     }
   }
@@ -918,12 +948,12 @@ class CommandKeyboardController: UIInputViewController {
   /// The next poll of a chain, unless a newer result has been drawn (it polls for
   /// itself) or a letter is down: the engine already has that letter, and a poll
   /// would take its model ranking before the screen shows it, so it would be dropped.
-  private func pollAgain(_ attempt: Int) {
+  private func pollAgain(_ version: UInt64, _ attempt: Int) {
     guard attempt < 100 else { return }
     let drawn = lastResult
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
       guard let self, self.lastResult === drawn, self.speculations.isEmpty else { return }
-      self.pollWhenIdle(attempt: attempt + 1)
+      self.pollWhenIdle(version, attempt: attempt + 1)
     }
   }
 
@@ -931,10 +961,12 @@ class CommandKeyboardController: UIInputViewController {
   /// on Tab. Like space, it waits for a running poll.
   func acceptCompletion() {
     guard !shownCompletion.isEmpty else { return }
+    pollVersion = Self.thread.nextInput()
+    let version = pollVersion
     withEngine {
       let result = Self.engine.acceptCompletion()
       DispatchQueue.main.async { self.apply(result) }
-      if result.pending { self.pollWhenIdle() }
+      if result.pending { self.pollWhenIdle(version) }
     }
   }
 
@@ -961,18 +993,21 @@ class CommandKeyboardController: UIInputViewController {
   /// nothing of it was ever drawn.
   private final class Speculation {
     let text: String
-    let sequence: UInt64
+    let sequence, version: UInt64
     var result: CassotisKeyResult?
     var passThrough = false
     var released = false
     var releasedAt: TimeInterval = 0
-    init(text: String, sequence: UInt64) { self.text = text; self.sequence = sequence }
+    init(text: String, sequence: UInt64, version: UInt64) {
+      self.text = text; self.sequence = sequence; self.version = version
+    }
   }
   private var speculations: [Speculation] = []
   /// Off for a run that measures the plain path (spec=0).
   static var speculates = true
   /// mode=type's measurements: release-to-drawn times of letters, and polls.
   private var measuring = false
+  private var pollVersion: UInt64 = 0
   private var releaseTimes: [Double] = []
   private var frameSamples: [Double] = [], measuredModelFrames: [Double] = [], measuredTabFrames: [Double] = []
   private var frameReplacements = 0
@@ -1032,7 +1067,7 @@ class CommandKeyboardController: UIInputViewController {
     guard Self.speculates, !forward, Self.engineState == 2, Self.rememberedMode == 0,
       Self.isPinyinLetter(text)
     else { return }
-    let speculation = Speculation(text: text, sequence: inputSequence)
+    let speculation = Speculation(text: text, sequence: inputSequence, version: pollVersion)
     speculations.append(speculation)
     let context = contextForKey()
     Self.thread.run(interruptsPoll: true) {
@@ -1076,7 +1111,7 @@ class CommandKeyboardController: UIInputViewController {
     if measuring {
       recordRelease(speculation.releasedAt, sequence: speculation.sequence)
     }
-    if result.pending { pollWhenIdle() }
+    if result.pending { pollWhenIdle(speculation.version) }
   }
 
   /// The panel dropped the press keyDown started (keyCancelHook): take the letter
@@ -1084,9 +1119,11 @@ class CommandKeyboardController: UIInputViewController {
   func keyCancelled() {
     guard let index = speculations.lastIndex(where: { !$0.released }) else { return }
     speculations.remove(at: index)
+    pollVersion = Self.thread.nextInput()
+    let version = pollVersion
     Self.thread.run(interruptsPoll: true) {
       let result = Self.engine.pressSpecial(1)  // backspace removes exactly that letter
-      if result.pending { self.pollWhenIdle() }
+      if result.pending { self.pollWhenIdle(version) }
     }
   }
 
@@ -1109,10 +1146,11 @@ class CommandKeyboardController: UIInputViewController {
       guard let self, self.inputSequence == input, self.preedit == composition,
         !self.showingPrediction else { return }
       let sequence = self.beginPredictionInput()
+      let version = self.pollVersion
       self.withEngine {
         guard let result = Self.engine.select(choice) else { return }
         DispatchQueue.main.async { self.apply(result, sequence: sequence) }
-        if result.pending { self.pollWhenIdle() }
+        if result.pending { self.pollWhenIdle(version) }
       }
     }
   }
@@ -1389,7 +1427,11 @@ class CommandKeyboardController: UIInputViewController {
     let minDuration = max(0, min(3600, Double(options["soak"] ?? "") ?? 0))
     var completed = 0, mismatches = 0, dispatched = 0
     var firstKeyTime: Double?, lastHostCheck: Double?
+    var energyAtFirstKey: UInt64 = 0, energyAtLastCheck: UInt64 = 0
+    var highestThermalState = clock.thermalState.rawValue
     var modelAtStart: Int32 = -2
+    var modelErrorAtStart = ""
+    let expectedModel = Int32(options["expect_model"] ?? "") ?? 1
     var minAvailable = EngineBridge.available()
     var footprintSamples: [Double] = []
     var lastSample = started - 60
@@ -1445,6 +1487,7 @@ class CommandKeyboardController: UIInputViewController {
           if !matches { mismatches += 1 }
           if clock.systemUptime - lastSample >= 60 {
             minAvailable = min(minAvailable, EngineBridge.available())
+            highestThermalState = max(highestThermalState, clock.thermalState.rawValue)
             footprintSamples.append(Double(EngineBridge.footprint()) / 1_048_576)
             lastSample = clock.systemUptime
           }
@@ -1459,11 +1502,15 @@ class CommandKeyboardController: UIInputViewController {
             }
             return
           }
+          energyAtLastCheck = EngineBridge.taskEnergyNanojoules()
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { finish() }
         return
       }
-      if firstKeyTime == nil { firstKeyTime = clock.systemUptime }
+      if firstKeyTime == nil {
+        energyAtFirstKey = EngineBridge.taskEnergyNanojoules()
+        firstKeyTime = clock.systemUptime
+      }
       dispatched += 1
       let token = tokens[position]
       let cursorKeys = [
@@ -1533,7 +1580,8 @@ class CommandKeyboardController: UIInputViewController {
         "measurement_version": 2, "label": label, "keys": tokens.count,
         "dispatched_tokens": dispatched, "requested_cycles": cycles,
         "learning_enabled": !Self.openUserDictionary.isEmpty, "isolated_test_data": Self.isolatedLearning,
-        "model_state_at_first_key": modelAtStart, "ready_to_last_host_check_s": lastHostCheck.map { $0 - (firstKeyTime ?? $0) } ?? 0,
+        "model_state_at_first_key": modelAtStart, "model_error_at_first_key": modelErrorAtStart,
+        "ready_to_last_host_check_s": lastHostCheck.map { $0 - (firstKeyTime ?? $0) } ?? 0,
         "available_min_mb": Double(minAvailable) / 1_048_576, "thermal_state": clock.thermalState.rawValue,
         "low_power": clock.isLowPowerModeEnabled, "frame_replaced": frameReplacements,
         "frame_pending_at_end": pendingFrame != nil,
@@ -1553,6 +1601,10 @@ class CommandKeyboardController: UIInputViewController {
         report["debug_context"] = result.debugContext
         report["debug_context_reported"] = result.debugContextReported
       }
+      if energyAtFirstKey > 0 && energyAtLastCheck > energyAtFirstKey {
+        report["process_energy_nj"] = energyAtLastCheck - energyAtFirstKey
+      }
+      report["thermal_state_sampled_max"] = max(highestThermalState, clock.thermalState.rawValue)
       for (name, samples) in [("observation_to_draw_ms", predictionObserveTimes), ("selection_to_draw_ms", predictionDrawTimes)] {
         let values = samples.sorted()
         if !values.isEmpty {
@@ -1585,6 +1637,7 @@ class CommandKeyboardController: UIInputViewController {
         if debug { Self.engine.setDebugMode(false) }
         let state = Self.engine.wait(forModel: 0)
         report["model_state"] = state
+        report["model_error"] = Self.engine.modelError()
         report["model_metrics_v1"] = Self.engine.endModelCounters()
         report["mode"] = Self.engine.inputMode()
         report["phrases"] = Self.engine.phraseCount()
@@ -1619,9 +1672,13 @@ class CommandKeyboardController: UIInputViewController {
         DispatchQueue.main.async { self.updatePredictionSetting(settings.predictionEnabled) }
       }
       if debug { Self.engine.setDebugMode(true) }
-      if options["lm"] != "0" { modelAtStart = Self.engine.wait(forModel: 180_000) }
+      if options["lm"] != "0" {
+        modelAtStart = Self.engine.wait(forModel: 180_000)
+        modelErrorAtStart = Self.engine.modelError()
+      }
       Self.engine.beginModelCounters()
       DispatchQueue.main.async {
+        if options["lm"] != "0", modelAtStart != expectedModel { finish(); return }
         if options["hostedit"]?.hasPrefix("note-") == true {
           // Removing the in-band test command can leave a cached empty paragraph.
           // Read the fixture's real insertion point before replaying its first key.
