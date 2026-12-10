@@ -1517,6 +1517,7 @@ implementation
 // https://gitlab.com/freepascal.org/fpc/source/-/merge_requests/1558
 
 uses
+    {$IFDEF CASSOTIS_BENCH_READINGS}nc_lm_trace,{$ENDIF}
     nc_long_edge_retention_model,
     nc_long_exact_edge_lattice_ranker_model,
     nc_long_ranker_features,
@@ -154366,6 +154367,9 @@ begin
     item.literal_choice := literal_choice;
     item.fuzzy_choice := fuzzy_choice;
     item.boundary_swapped := boundary_swapped;
+    {$IFDEF CASSOTIS_BENCH_READINGS}
+    nc_lm_write_line(UTF8Encode('fixture_segment' + #9 + item.text + #9 + item.pinyin + #9 + item.canonical_pinyin));
+    {$ENDIF}
     m_confirmed_segments.Add(item);
     m_confirmed_text := m_confirmed_text + text;
     if Length(split_text_units(Trim(text))) = 1 then

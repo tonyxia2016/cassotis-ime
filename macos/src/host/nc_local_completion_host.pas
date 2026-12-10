@@ -7,7 +7,7 @@ unit nc_local_completion_host;
 // Tab continuation uses the same character LM as selection and correction.
 // Results return through the service's context/generation checked polling path.
 interface
-uses SysUtils, Classes, SyncObjs, nc_platform_compat, nc_engine_intf, nc_char_lm, nc_types;
+uses SysUtils, Classes, SyncObjs, nc_platform_compat, nc_engine_intf, nc_char_lm, nc_types, nc_lm_trace;
 
 const c_nc_local_completion_result_timeout_ms = 80;
 type
@@ -17,6 +17,7 @@ type
         // a later settings change while the worker is scoring it.
         dictionary_variant: TncDictionaryVariant;
         context_id, context_instance_id, generation_id: QWord;
+        trace: TncLmTraceId;
         request: TncLongNeuralCompletionRequest;
     end;
     TncLocalCompletionFinished = record
@@ -285,6 +286,11 @@ begin
             if not PopTask(task) then Continue;
         end;
         if FWorker.Terminated then Break;
+        if nc_lm_tracing then
+        begin
+            nc_lm_current := task.trace;
+            nc_lm_event(nc_lm_current, 'start');
+        end;
         completion_result := Default(TncLongNeuralCompletionResult);
         try
             accepted := RunTask(task, completion_result);

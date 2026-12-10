@@ -134,7 +134,7 @@ function nc_shared_lm_threads: Integer;
 
 implementation
 
-uses fpjson, jsonparser, nc_runtime_paths, nc_io_compat, nc_lm_runtime;
+uses fpjson, jsonparser, nc_runtime_paths, nc_io_compat, nc_lm_runtime, nc_lm_trace;
 
 // The same hardware policy is used by repair, foreground and background work.
 function sysctlbyname(name: PAnsiChar; oldp: Pointer; oldlenp: PSizeUInt;
@@ -242,7 +242,7 @@ end;
 procedure log_model_state(const message_text: string);
 begin
     if GetEnvironmentVariable('CASSOTIS_CHAR_LM_PROFILE') = '1' then
-        WriteLn(StdErr, UTF8Encode('[INFO] char-lm ' + message_text));
+        nc_lm_write_line(UTF8Encode('[INFO] char-lm ' + message_text));
 end;
 
 constructor TncCharLmLoader.Create(const owner: TncCharLmHost);
@@ -262,9 +262,14 @@ var started: QWord;
 begin
     started := nc_monotonic_tick_ms;
     repeat
-        if m_gate.TryEnter then Exit(True);
+        if m_gate.TryEnter then
+        begin
+            if nc_lm_tracing then nc_lm_event(nc_lm_current, 'gate_acquired', nc_monotonic_tick_ms - started);
+            Exit(True);
+        end;
         Sleep(1);
     until nc_monotonic_tick_ms - started >= c_foreground_wait_ms;
+    if nc_lm_tracing then nc_lm_event(nc_lm_current, 'gate_timeout', nc_monotonic_tick_ms - started);
     Result := False;
 end;
 
@@ -587,6 +592,7 @@ begin
     else if (Length(next_texts) > 0) and ((top_k < 1) or (top_k > 32)) then Exit;
     // The native ABI uses terminated UTF-16 strings; never silently truncate.
     if Pos(#0, context) > 0 then Exit;
+    if nc_lm_tracing then nc_lm_trace_native(m_module);
     SetLength(pointers, Length(texts));
     for idx := 0 to High(texts) do
     begin
@@ -657,6 +663,7 @@ begin
     SetLength(logp, 0);
     if (not Assigned(m_continue)) or (text = '') or (max_chars < 1) or (max_chars > 32) or
         (Pos(#0, context) > 0) or (Pos(#0, text) > 0) then Exit;
+    if nc_lm_tracing then nc_lm_trace_native(m_module);
     SetLength(buffer, 2 * max_chars + 1);
     SetLength(logp, max_chars);
     produced := m_continue(m_handle, PWideChar(context), PWideChar(text), max_chars,

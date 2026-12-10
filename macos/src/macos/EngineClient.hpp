@@ -104,6 +104,7 @@ public:
     EngineClient &operator=(const EngineClient &) = delete;
     bool connect(const std::string &path);
     bool connected() const { return fd_ >= 0; }
+    uint64_t generation() const { return generation_; }
     void disconnect();
     void active(bool value);
     void reset();

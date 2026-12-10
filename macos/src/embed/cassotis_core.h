@@ -75,6 +75,8 @@ int32_t cassotis_core_parse_phrases(const char *json, uint32_t json_length,
 // skips the model calls it has not started and returns soon. A host calls it
 // when a key arrives during such a poll, then discards that poll's result.
 void cassotis_core_interrupt(void);
+// Returns 1 if this signal reached a running deferred character-model pass.
+int32_t cassotis_core_try_interrupt(void);
 
 #ifdef __cplusplus
 }

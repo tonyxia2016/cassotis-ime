@@ -12,6 +12,8 @@
 // bits whatever else a run holds and wherever the run puts it. A scoring call
 // therefore keeps the tokens it computed, and a later call runs only the ones
 // it does not find among them (CharLmMemo).
+#include "nc_lm_metrics.inc"
+
 namespace {
 static_assert(sizeof(char16_t) == 2, "Character LM text ABI uses UTF-16");
 
@@ -337,6 +339,7 @@ std::vector<Ort::Value> CharLmRun(CharLmHandle& h, const std::vector<int64_t>& i
     const std::vector<int64_t>& positions, const std::vector<int32_t>& mask,
     int64_t past_length, std::vector<Ort::Value>* past, bool want_presents,
     Ort::RunOptions& options, const std::vector<uint8_t>* /*read*/ = nullptr) {
+    lmCount(NC_LM_RUNS);
     auto memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
     const int64_t n = static_cast<int64_t>(ids.size());
     const std::array<int64_t, 2> ids_shape{1, n};
@@ -363,8 +366,13 @@ std::vector<Ort::Value> CharLmRun(CharLmHandle& h, const std::vector<int64_t>& i
     std::vector<const char*> output_names{h.output_names[0].c_str()};
     if (want_presents)
         for (size_t i = 1; i < h.output_names.size(); ++i) output_names.push_back(h.output_names[i].c_str());
-    return h.session->Run(options, input_names.data(), inputs.data(), inputs.size(),
+    lmCount(NC_LM_GRAPHS);
+    lmCount(NC_LM_INPUT_ROWS, n);
+    const auto started = lmStart();
+    auto outputs = h.session->Run(options, input_names.data(), inputs.data(), inputs.size(),
         output_names.data(), output_names.size());
+    lmElapsed(NC_LM_GRAPH_NS, started);
+    return outputs;
 }
 
 #endif  // NC_CHAR_LM_COREML
@@ -438,7 +446,10 @@ int CharLmScore(CharLmHandle& h, const char16_t* context, const char16_t* const*
         auto find = [&](int32_t parent, int64_t token) {
             const uint64_t key = CharLmMemo::ChildKey(parent, token);
             const auto known = memo.children.find(key);
-            if (known != memo.children.end()) return known->second;
+            if (known != memo.children.end()) {
+                lmCount(NC_LM_MEMO_LOOKUP_HITS);
+                return known->second;
+            }
             const auto added = fresh_children.find(key);
             return added == fresh_children.end() ? -1 : added->second;
         };
@@ -1044,6 +1055,7 @@ extern "C" CASSOTIS_EXPORT void nc_lm_destroy(void* handle) {
 extern "C" CASSOTIS_EXPORT int nc_lm_score(void* handle, const char16_t* context,
     const char16_t* const* texts, int count, int min_count, int max_nodes, float* out_logp,
     int timeout_ms, char* error, int capacity) {
+    LmCall measure(NC_LM_SCORE);
     SetError(error, capacity, "");
     try {
         if (!handle || !texts || !out_logp || count <= 0 || count > kCharLmMaxTexts ||
@@ -1070,6 +1082,7 @@ extern "C" CASSOTIS_EXPORT int nc_lm_score_next(void* handle, const char16_t* co
     const char16_t* const* texts, int count, int min_count, int max_nodes, float* out_logp,
     const int* next_indices, int next_count, int top_k, uint32_t* out_next_code_points,
     float* out_next_logp, int timeout_ms, char* error, int capacity) {
+    LmCall measure(NC_LM_NEXT);
     SetError(error, capacity, "");
     try {
         if (!handle || !texts || !out_logp || count <= 0 || count > kCharLmMaxTexts ||
@@ -1101,6 +1114,7 @@ extern "C" CASSOTIS_EXPORT int nc_lm_score_next_query(void* handle, const char16
     const char16_t* const* texts, int count, int min_count, int max_nodes, float* out_logp,
     const int* next_indices, int next_count, int query_count, const uint32_t* query_code_points,
     float* out_query_logp, int timeout_ms, char* error, int capacity) {
+    LmCall measure(NC_LM_QUERY);
     SetError(error, capacity, "");
     try {
         if (!handle || !texts || !out_logp || count <= 0 || count > kCharLmMaxTexts ||
@@ -1130,6 +1144,7 @@ extern "C" CASSOTIS_EXPORT int nc_lm_score_next_query(void* handle, const char16
 extern "C" CASSOTIS_EXPORT int nc_lm_continue(void* handle, const char16_t* context,
     const char16_t* prefix, int max_chars, char16_t* out_text, int out_capacity, float* out_logp,
     int timeout_ms, char* error, int capacity) {
+    LmCall measure(NC_LM_CONTINUE);
     SetError(error, capacity, "");
     try {
         if (!handle || !prefix || !out_text || !out_logp || max_chars <= 0 || max_chars > 32 ||
@@ -1163,6 +1178,7 @@ extern "C" CASSOTIS_EXPORT int nc_lm_correct(void* handle, const char16_t* conte
     const char16_t* draft, const uint32_t* allowed_code_points, const int* allowed_offsets,
     int width, char16_t* out_text, int out_capacity, float* out_gain, int timeout_ms,
     char* error, int capacity) {
+    LmCall measure(NC_LM_CORRECT);
     SetError(error, capacity, "");
     try {
         if (!handle || !draft || !allowed_code_points || !allowed_offsets || !out_text || !out_gain ||
@@ -1209,6 +1225,7 @@ extern "C" CASSOTIS_EXPORT int nc_lm_correct_with(void* handle, const char16_t* 
     float* candidate_gains,
     char16_t* out_text, int out_capacity, float* out_gain, int timeout_ms,
     char* error, int capacity) {
+    LmCall measure(NC_LM_CORRECT_WITH);
     SetError(error, capacity, "");
     try {
         if (!handle || !draft || !allowed_code_points || !allowed_offsets || !out_text || !out_gain ||

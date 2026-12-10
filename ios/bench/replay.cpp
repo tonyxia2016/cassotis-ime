@@ -1,4 +1,5 @@
 #include "replay.hpp"
+#include "replay_interrupter.hpp"
 #include "cassotis_core.h"
 #include <TargetConditionals.h>
 #include <algorithm>
@@ -32,6 +33,37 @@ MemorySnapshot memorySnapshot() {
     return s;
 }
 
+nc_lm_metrics_v1 beginModelMeasurement() {
+    nc_lm_metrics_v1 before{};
+    nc_lm_snapshot_v1(&before);
+    nc_lm_measure_v1(1);
+    return before;
+}
+
+std::string endModelMeasurement(const nc_lm_metrics_v1 &before) {
+    nc_lm_measure_v1(0);
+    nc_lm_metrics_v1 after{};
+    nc_lm_snapshot_v1(&after);
+    static constexpr const char *operations[] = {"score", "next", "query", "continue", "correct", "correct_with"};
+    static constexpr const char *metrics[] = {"calls", "runs", "graphs", "input_rows", "converted_rows",
+        "lock_ns", "graph_ns", "convert_ns", "memo_lookup_hits"};
+    static_assert(sizeof operations / sizeof *operations == NC_LM_OPERATIONS);
+    static_assert(sizeof metrics / sizeof *metrics == NC_LM_METRICS);
+    std::ostringstream json;
+    json << '{';
+    for (int op = 0; op < NC_LM_OPERATIONS; ++op) {
+        if (op) json << ',';
+        json << '"' << operations[op] << "\":{";
+        for (int m = 0; m < NC_LM_METRICS; ++m) {
+            if (m) json << ',';
+            json << '"' << metrics[m] << "\":" << after.values[op][m] - before.values[op][m];
+        }
+        json << '}';
+    }
+    json << '}';
+    return json.str();
+}
+
 std::vector<Sentence> loadCorpus(const std::string &path) {
     std::vector<Sentence> rows;
     std::ifstream in(path);
@@ -60,48 +92,6 @@ static double quantile(const std::vector<float> &sorted, double q) {
     return sorted[size_t(q * double(sorted.size() - 1))];
 }
 
-// Calls cassotis_core_interrupt at a deadline unless disarmed first: the user
-// pressing the next key while a poll still runs.
-class Interrupter {
-public:
-    Interrupter() : thread_([this] { run(); }) {}
-    ~Interrupter() {
-        { std::lock_guard<std::mutex> lock(mutex_); quit_ = true; }
-        changed_.notify_all();
-        thread_.join();
-    }
-    void arm(std::chrono::steady_clock::time_point deadline) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        deadline_ = deadline;
-        armed_ = true;
-        fired_ = false;
-        changed_.notify_all();
-    }
-    // True when it fired.
-    bool disarm() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        armed_ = false;
-        changed_.notify_all();
-        return fired_;
-    }
-private:
-    void run() {
-        std::unique_lock<std::mutex> lock(mutex_);
-        while (!quit_) {
-            if (!armed_) { changed_.wait(lock); continue; }
-            if (changed_.wait_until(lock, deadline_, [this] { return quit_ || !armed_; })) continue;
-            cassotis_core_interrupt();
-            fired_ = true;
-            armed_ = false;
-        }
-    }
-    std::mutex mutex_;
-    std::condition_variable changed_;
-    bool armed_ = false, fired_ = false, quit_ = false;
-    std::chrono::steady_clock::time_point deadline_{};
-    std::thread thread_;
-};
-
 ReplayResult replay(EngineClient &client, const std::vector<Sentence> &corpus,
                     const ReplayOptions &options, const ReplayProgress &progress) {
     using clock = std::chrono::steady_clock;
@@ -113,6 +103,7 @@ ReplayResult replay(EngineClient &client, const std::vector<Sentence> &corpus,
     latency.reserve(options.maxKeys + 64);
     if (options.onKey) uiLatency.reserve(options.maxKeys + 64);
     std::FILE *digests = options.digestPath.empty() ? nullptr : std::fopen(options.digestPath.c_str(), "w");
+    const auto metricsBefore = beginModelMeasurement();
     const auto began = clock::now();
     auto seconds = [&] { return std::chrono::duration<double>(clock::now() - began).count(); };
     bool stop = corpus.empty();
@@ -133,8 +124,9 @@ ReplayResult replay(EngineClient &client, const std::vector<Sentence> &corpus,
         if (progress && !progress(s)) stop = true;
     };
     std::vector<float> pollLatency;
-    std::unique_ptr<Interrupter> interrupter;
-    if (options.poll && options.paceMicros) interrupter = std::make_unique<Interrupter>();
+    std::unique_ptr<ReplayInterrupter> interrupter;
+    if (options.poll && options.paceMicros)
+        interrupter = std::make_unique<ReplayInterrupter>([] { return cassotis_core_try_interrupt() == 1; });
     bool pollDue = false;               // the last key returned pending
     auto due = clock::now();            // when the user presses the next key
     const auto pace = std::chrono::microseconds(options.paceMicros);
@@ -142,12 +134,20 @@ ReplayResult replay(EngineClient &client, const std::vector<Sentence> &corpus,
     auto pollBefore = [&](bool interrupts, uint64_t &h) {
         if (!pollDue) return;
         pollDue = false;
-        if (interrupter && interrupts) interrupter->arm(due);
+        const auto ticket = interrupter && interrupts ? interrupter->arm(due) : 0;
         auto p0 = clock::now();
         Result p = client.poll();
         pollLatency.push_back(std::chrono::duration<float, std::milli>(clock::now() - p0).count());
         ++out.polls;
-        if (interrupter && interrupter->disarm()) { ++out.pollsInterrupted; return; }
+        if (ticket) {
+            const auto outcome = interrupter->disarm(ticket);
+            if (outcome.fired) {
+                ++out.pollsInterrupted;
+                out.pollsHitPass += outcome.hitPass;
+                ++out.pollsDiscarded;
+                return;
+            }
+        }
         if (!p.handled) return;
         ++out.pollsApplied;
         if (options.onKey) options.onKey(p);
@@ -215,6 +215,7 @@ ReplayResult replay(EngineClient &client, const std::vector<Sentence> &corpus,
     if (digests) std::fclose(digests);
     if (census) std::fclose(census);
     out.seconds = seconds();
+    out.modelMetrics = endModelMeasurement(metricsBefore);
     out.end = memorySnapshot();
     if (!latency.empty()) {
         double sum = 0; for (float v : latency) sum += v;
@@ -249,9 +250,9 @@ static std::string escaped(const std::string &v) {
 }
 std::string toJSON(const ReplayResult &r, const std::string &label, const MemorySnapshot &beforeOpen,
                    const MemorySnapshot &afterOpen, double openSeconds) {
-    char line[1024];
+    char line[2048];
     std::ostringstream o;
-    o << "{\n  \"label\": \"" << escaped(label) << "\",\n";
+    o << "{\n  \"replay_counter_version\": 2,\n  \"label\": \"" << escaped(label) << "\",\n";
     std::snprintf(line, sizeof line,
         "  \"before_open_mb\": %.1f, \"after_open_mb\": %.1f, \"open_seconds\": %.3f,\n"
         "  \"keys\": %u, \"sentences\": %u, \"first_hits\": %u, \"first_rate\": %.4f, \"deferred\": %u,\n"
@@ -259,15 +260,16 @@ std::string toJSON(const ReplayResult &r, const std::string &label, const Memory
         "  \"ui_p50_ms\": %.2f, \"ui_p95_ms\": %.2f, \"ui_p99_ms\": %.2f, \"ui_worst_ms\": %.1f,\n"
         "  \"end_mb\": %.1f, \"peak_mb\": %.1f, \"available_end_mb\": %.1f, \"available_min_mb\": %.1f,\n"
         "  \"model_state\": %d, \"model_seconds\": %.2f,\n"
-        "  \"polls\": %u, \"polls_applied\": %u, \"polls_interrupted\": %u, \"poll_p50_ms\": %.2f, \"poll_p95_ms\": %.2f, \"poll_worst_ms\": %.1f,\n"
+        "  \"polls\": %u, \"polls_applied\": %u, \"polls_interrupted\": %u, \"timer_fired\": %u, \"interrupt_hit_pass\": %u, \"poll_results_discarded\": %u, \"poll_p50_ms\": %.2f, \"poll_p95_ms\": %.2f, \"poll_worst_ms\": %.1f,\n"
         "  \"digest\": \"%016" PRIx64 "\",\n",
         mb(beforeOpen.footprint), mb(afterOpen.footprint), openSeconds,
         r.keys, r.sentences, r.firstHits, r.sentences ? double(r.firstHits) / r.sentences : 0.0, r.deferred,
         r.seconds, r.p50, r.p95, r.p99, r.worst, r.mean, r.uiP50, r.uiP95, r.uiP99, r.uiWorst,
         mb(r.end.footprint), mb(r.end.footprintPeak), mb(r.end.available), mb(r.minAvailable),
-        r.modelState, r.modelSeconds, r.polls, r.pollsApplied, r.pollsInterrupted, r.pollP50, r.pollP95,
+        r.modelState, r.modelSeconds, r.polls, r.pollsApplied, r.pollsInterrupted, r.pollsInterrupted, r.pollsHitPass, r.pollsDiscarded, r.pollP50, r.pollP95,
         r.pollWorst, r.digest);
     o << line;
+    o << "  \"model_metrics_v1\": " << (r.modelMetrics.empty() ? "null" : r.modelMetrics) << ",\n";
     o << "  \"error\": \"" << escaped(r.error) << "\",\n  \"samples\": [";
     for (size_t i = 0; i < r.samples.size(); ++i) {
         const auto &s = r.samples[i];

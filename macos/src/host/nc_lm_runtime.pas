@@ -57,6 +57,7 @@ const
   taken here; the hosts call them through their own exact signatures. }
 procedure nc_lm_create; cdecl; external;
 procedure nc_lm_destroy; cdecl; external;
+procedure nc_lm_trace_id_v1; cdecl; external;
 procedure nc_lm_score; cdecl; external;
 procedure nc_lm_score_next; cdecl; external;
 procedure nc_lm_score_next_query; cdecl; external;
@@ -70,6 +71,7 @@ begin
     {$IFDEF CASSOTIS_EMBEDDED}
     if name = 'nc_lm_create' then Exit(@nc_lm_create);
     if name = 'nc_lm_destroy' then Exit(@nc_lm_destroy);
+    if name = 'nc_lm_trace_id_v1' then Exit(@nc_lm_trace_id_v1);
     if name = 'nc_lm_score' then Exit(@nc_lm_score);
     if name = 'nc_lm_score_next' then Exit(@nc_lm_score_next);
     if name = 'nc_lm_score_next_query' then Exit(@nc_lm_score_next_query);

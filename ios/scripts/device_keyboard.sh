@@ -50,7 +50,13 @@ while [[ $SECONDS -lt $deadline ]]; do
     [[ -n "$new" ]] && break
 done
 [[ -n "$new" ]] || { echo "no report within ${timeout_s}s" >&2; exit 1; }
-out="$root/results/$label.json"
+results="${CASSOTIS_RESULTS:-$root/results}"
+mkdir -p "$results"
+out="$results/$label.json"
 xcrun devicectl device copy from --device "$device" --domain-type appDataContainer \
     --domain-identifier "$bundle" --source "Documents/reports/$new" --destination "$out" >/dev/null 2>&1
-python3 -I "$root/scripts/show_report.py" "$out"
+details="$(mktemp)"
+trap 'rm -f "$details"' EXIT
+xcrun devicectl device info details --device "$device" --json-output "$details" >/dev/null
+product="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["result"]["hardwareProperties"]["productType"])' "$details")"
+python3 -I "$root/scripts/show_report.py" "$out" "$label" "$options" "$product"

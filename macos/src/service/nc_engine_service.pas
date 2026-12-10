@@ -30,6 +30,7 @@ type
     TncEngineService = class(TncEngineCore)
     private
         FContexts: TncEngineContextRegistry;
+        FTraceService, FTraceKey: QWord;
         FEngine: TncEngine;
         FInputDiagnostics: TncPinyinInputDiagnostics;
         FStateStore: TncUserDictionary;
@@ -135,7 +136,7 @@ type
         { From any thread: a poll that is rerunning candidates with the
           character LM (char_lm_deferred) skips the model calls it has not
           made yet and returns soon; a key waiting behind it starts sooner. }
-        procedure InterruptCharLmPass;
+        function InterruptCharLmPass: Boolean;
         { On the serving thread, before a poll: answer it at once with nothing
           new. The socket server calls it when a letter or backspace already
           waits behind the poll, which that key would make stale anyway. }
@@ -151,7 +152,7 @@ type
 implementation
 
 uses
-    nc_custom_phrases,
+    nc_lm_trace, nc_custom_phrases,
     SysUtils,
     nc_config,
     nc_platform_compat,
@@ -196,6 +197,7 @@ var
     runtime_directory: string;
     char_lm_host: TncCharLmHost;
 begin
+    if nc_lm_tracing then FTraceService := nc_lm_next_id;
     FContexts := TncEngineContextRegistry.Create;
     FEngine := nil;
     FInputDiagnostics := TncPinyinInputDiagnostics.Create;
@@ -652,6 +654,10 @@ begin
     context.SelectCandidate(FEngine.get_selected_index);
     completion := FEngine.get_one_key_completion;
     context.SetCompletion(completion.full_pinyin, completion.text, completion.source);
+    {$IFDEF CASSOTIS_BENCH_READINGS}
+    nc_lm_write_line(UTF8Encode(Format('fixture_tab' + #9 + '%u' + #9 + '%u' + #9 + '%d' + #9 + '%s' + #9 + '%s',
+        [context.Id, context.Generation, Ord(completion.source), completion.text, completion.full_pinyin])));
+    {$ENDIF}
     context.LearnedCandidatesInvalid := False;
 end;
 
@@ -745,6 +751,11 @@ begin
     task.context_id := context.Id;
     task.context_instance_id := context.InstanceId;
     task.generation_id := context.Generation;
+    if nc_lm_tracing then
+    begin
+        task.trace := nc_lm_trace_id(FTraceService, context.Id, context.InstanceId, context.Generation, context.TraceKey, lm_tab);
+        nc_lm_event(task.trace, 'queue');
+    end;
     Result := FLocalCompletionHost.Enqueue(task);
 end;
 
@@ -760,6 +771,11 @@ begin
     task.context_id := context.Id;
     task.context_instance_id := context.InstanceId;
     task.generation_id := context.Generation;
+    if nc_lm_tracing then
+    begin
+        task.trace := nc_lm_trace_id(FTraceService, context.Id, context.InstanceId, context.Generation, context.TraceKey, lm_one_key);
+        nc_lm_event(task.trace, 'queue');
+    end;
     Result := FOneKeyRerankHost.Enqueue(task);
 end;
 
@@ -1076,9 +1092,10 @@ begin
     FSkipNextPoll := True;
 end;
 
-procedure TncEngineService.InterruptCharLmPass;
+function TncEngineService.InterruptCharLmPass: Boolean;
 begin
-    if InterlockedCompareExchange(FCharLmPassRunning, 0, 0) = 1 then
+    Result := InterlockedCompareExchange(FCharLmPassRunning, 0, 0) = 1;
+    if Result then
     begin
         InterlockedExchange(FCharLmPassInterrupted, 1);
         SuspendCharLm(True);
@@ -1101,6 +1118,17 @@ var
     deferred: Boolean;
     context: TncEngineContext;
 begin
+    if nc_lm_tracing then
+    begin
+        context := FContexts.Find(context_id);
+        if context <> nil then
+        begin
+            Inc(FTraceKey);
+            context.TraceKey := FTraceKey;
+            nc_lm_current := nc_lm_trace_id(FTraceService, context_id, context.InstanceId, generation_id, FTraceKey, lm_edit);
+            nc_lm_event(nc_lm_current, 'start');
+        end;
+    end;
     deferred := g_char_lm_deferred and (FCharLmHost <> nil) and (FLmRepairHost <> nil) and
         (FCharLmHost.model_state = 1);
     if not deferred then
@@ -1337,6 +1365,11 @@ begin
     context := FContexts.Find(context_id);
     if (context = nil) or (context.Generation <> generation_id) or
         not context.Active then Exit;
+    if nc_lm_tracing then
+    begin
+        nc_lm_current := nc_lm_trace_id(FTraceService, context_id, context.InstanceId, generation_id, context.TraceKey, lm_poll);
+        nc_lm_event(nc_lm_current, 'poll', Ord(context.CharLmRerankPending) + 2*Ord(context.LongCompletionPending) + 4*Ord(context.OneKeyRerankPending));
+    end;
     previous := Default(TncRerankedViewport);
     if (FLoadedContextId = context.Id) and (Length(context.CandidatePages) > 0) then
     begin

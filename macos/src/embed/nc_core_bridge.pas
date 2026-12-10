@@ -24,6 +24,7 @@ function cassotis_core_model_state(timeout_ms: LongInt): LongInt; cdecl;
 function cassotis_core_parse_phrases(json: PAnsiChar; json_length: Cardinal;
     output: PByte; capacity: Cardinal): LongInt; cdecl;
 procedure cassotis_core_interrupt; cdecl;
+function cassotis_core_try_interrupt: LongInt; cdecl;
 
 implementation
 
@@ -47,6 +48,8 @@ const
 
 var
     g_service: TncEngineService = nil;
+    g_interrupt_target: TncEngineService = nil;
+    g_interrupt_lock: TRTLCriticalSection;
     g_dispatcher: TncIpcDispatcher = nil;
     // Only an undersized read keeps a frame. A retry copies the original answer.
     g_pending_request, g_pending_reply: TBytes;
@@ -91,6 +94,9 @@ begin
             Exit(c_err_open);
         end;
         g_dispatcher := TncIpcDispatcher.Create(g_service);
+        EnterCriticalSection(g_interrupt_lock);
+        g_interrupt_target := g_service;
+        LeaveCriticalSection(g_interrupt_lock);
         Result := c_ok;
     except
         on E: Exception do
@@ -332,19 +338,33 @@ begin
     end;
 end;
 
+function cassotis_core_try_interrupt: LongInt; cdecl;
+begin
+    Result := 0;
+    EnterCriticalSection(g_interrupt_lock);
+    try
+        try
+            if g_interrupt_target <> nil then
+                Result := Ord(g_interrupt_target.InterruptCharLmPass);
+        except
+            Result := 0;
+        end;
+    finally
+        LeaveCriticalSection(g_interrupt_lock);
+    end;
+end;
+
 procedure cassotis_core_interrupt; cdecl;
 begin
-    // Any thread, while another call may run: only atomic flags are touched.
-    try
-        if g_service <> nil then
-            g_service.InterruptCharLmPass;
-    except
-    end;
+    cassotis_core_try_interrupt;
 end;
 
 procedure cassotis_core_close; cdecl;
 begin
     try
+        EnterCriticalSection(g_interrupt_lock);
+        g_interrupt_target := nil;
+        LeaveCriticalSection(g_interrupt_lock);
         g_pending_request := nil;
         g_pending_reply := nil;
         FreeAndNil(g_dispatcher);
@@ -355,4 +375,8 @@ begin
     end;
 end;
 
+initialization
+    InitCriticalSection(g_interrupt_lock);
+finalization
+    DoneCriticalSection(g_interrupt_lock);
 end.

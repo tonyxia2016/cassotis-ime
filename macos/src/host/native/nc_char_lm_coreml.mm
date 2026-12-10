@@ -364,7 +364,11 @@ void CharLmPredict(CharLmCoreMlModel& model, const std::vector<uint32_t>& tokens
         }
     }
     NSError* error = nil;
+    lmCount(NC_LM_GRAPHS);
+    lmCount(NC_LM_INPUT_ROWS, tokens.size());
+    const auto graphStart = lmStart();
     id<MLFeatureProvider> output = [f.model predictionFromFeatures:f.input options:f.options error:&error];
+    lmElapsed(NC_LM_GRAPH_NS, graphStart);
     if (!output)
         throw std::runtime_error(std::string("character LM run failed: ") +
             (error ? error.localizedDescription.UTF8String : "unknown error"));
@@ -376,6 +380,7 @@ void CharLmPredict(CharLmCoreMlModel& model, const std::vector<uint32_t>& tokens
     const size_t token_stride = static_cast<size_t>(logp.strides[1].integerValue);
     const size_t vocab_stride = static_cast<size_t>(logp.strides[2].integerValue);
     const _Float16* bytes = static_cast<const _Float16*>(logp == f.logp ? model.Output() : logp.dataPointer);
+    const auto conversionStart = lmStart();
     for (const auto& [node, row] : rows) {
         const _Float16* source = bytes + static_cast<size_t>(node) * token_stride;
         float* target = out + row * vocab;
@@ -384,12 +389,15 @@ void CharLmPredict(CharLmCoreMlModel& model, const std::vector<uint32_t>& tokens
         else
             for (size_t v = 0; v < vocab; ++v) target[v] = static_cast<float>(source[v * vocab_stride]);
     }
+    lmCount(NC_LM_CONVERTED_ROWS, rows.size());
+    lmElapsed(NC_LM_CONVERT_NS, conversionStart);
 }
 
 std::vector<Ort::Value> CharLmRun(CharLmHandle& h, const std::vector<int64_t>& ids,
     const std::vector<int64_t>& positions, const std::vector<int32_t>& mask,
     int64_t past_length, std::vector<Ort::Value>* past, bool /*want_presents*/,
     Ort::RunOptions& options, const std::vector<uint8_t>* read) {
+    lmCount(NC_LM_RUNS);
     if (options.Terminated()) throw std::runtime_error("character LM deadline passed");
     const size_t n = ids.size();
     const size_t width = static_cast<size_t>(past_length) + n;
@@ -446,7 +454,9 @@ std::vector<Ort::Value> CharLmRun(CharLmHandle& h, const std::vector<int64_t>& i
     auto key = [](int32_t node, uint32_t packed) {
         return (static_cast<uint64_t>(static_cast<uint32_t>(node + 1)) << 32) | packed;
     };
+    const auto lockStart = lmStart();
     std::lock_guard<std::mutex> lock(model.mutex());
+    lmElapsed(NC_LM_LOCK_NS, lockStart);
     for (size_t begin = 0; begin < n;) {
         tokens.clear();
         parents.clear();

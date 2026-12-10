@@ -59,6 +59,8 @@ NS_ASSUME_NONNULL_BEGIN
 + (uint64_t)footprint;
 + (uint64_t)footprintPeak;
 + (uint64_t)available;
+- (void)beginModelCounters;
+- (NSDictionary *)endModelCounters;
 // Before the engine opens; see cassotis_core_set_option.
 + (void)setOption:(NSString *)name value:(int32_t)value;
 // cassotis_core_interrupt: safe on any thread while the engine thread polls.

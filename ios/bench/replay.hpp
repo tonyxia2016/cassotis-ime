@@ -4,6 +4,7 @@
 // The same code runs in the macOS CLI and inside the iOS keyboard extension.
 #pragma once
 #include "EngineClient.hpp"
+#include "../../macos/src/host/native/nc_lm_metrics.h"
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -16,6 +17,8 @@ struct MemorySnapshot {
     uint64_t available = 0;      // os_proc_available_memory(), 0 off iOS
 };
 MemorySnapshot memorySnapshot();
+nc_lm_metrics_v1 beginModelMeasurement();
+std::string endModelMeasurement(const nc_lm_metrics_v1 &before);
 
 struct Sentence { std::string target, keys; };
 std::vector<Sentence> loadCorpus(const std::string &path);
@@ -55,9 +58,10 @@ struct ReplayResult {
     // Polls after pending keys: how many, how many changed the candidates,
     // how many the next key interrupted, and how long they took.
     uint32_t polls = 0, pollsApplied = 0, pollsInterrupted = 0;
+    uint32_t pollsHitPass = 0, pollsDiscarded = 0;
     double pollP50 = 0, pollP95 = 0, pollWorst = 0;
     std::vector<ReplaySample> samples;
-    std::string error;
+    std::string modelMetrics, error;
 };
 using ReplayProgress = std::function<bool(const ReplaySample &)>;  // false stops
 ReplayResult replay(EngineClient &client, const std::vector<Sentence> &corpus,

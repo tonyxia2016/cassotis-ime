@@ -89,10 +89,17 @@ static CassotisKeyResult *wrap(const Result &r) {
     int32_t _modelState;
     double _modelSeconds;
     std::string _modelError;
+    nc_lm_metrics_v1 _metricsBefore;
 }
 - (instancetype)init {
     if ((self = [super init])) _modelState = -2;
     return self;
+}
+- (void)beginModelCounters { _metricsBefore = beginModelMeasurement(); }
+- (NSDictionary *)endModelCounters {
+    auto json = endModelMeasurement(_metricsBefore);
+    NSData *data = [NSData dataWithBytes:json.data() length:json.size()];
+    return [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
 }
 + (uint64_t)footprint { return memorySnapshot().footprint; }
 + (uint64_t)footprintPeak { return memorySnapshot().footprintPeak; }

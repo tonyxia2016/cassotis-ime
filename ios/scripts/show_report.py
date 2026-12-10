@@ -1,7 +1,62 @@
 #!/usr/bin/env python3
 """One-screen summary of a keyboard report."""
-import json, sys
+import itertools
+import json
+import re
+import sys
+from pathlib import Path
 j = json.load(open(sys.argv[1]))
+if len(sys.argv) >= 4:
+    label, options = sys.argv[2], dict(t.split("=", 1) for t in sys.argv[3].split() if "=" in t)
+    mode = options.get("mode", "batch")
+    r = j.get("run", {})
+    def require(condition, message):
+        if not condition:
+            sys.exit(f"{label}: {message}")
+    if mode in ("type", "batch"):
+        require(r.get("label") == label, "unexpected or missing run label")
+        require(bool(j.get("device")), "missing device product type")
+        if len(sys.argv) >= 5:
+            require(j["device"] == sys.argv[4], "report came from a different device")
+        require(not r.get("error"), str(r.get("error")))
+        if options.get("lm", "1") != "0":
+            require(r.get("model_state") == int(options.get("expect_model", 1)), "model was not ready")
+        if mode == "type":
+            require("document" in r and r.get("cycles", 0) >= int(options.get("cycles", 1)), "unfinished typing run")
+            require(r.get("mismatches") == 0, "host text mismatch")
+            if "expect" in options:
+                require(r["document"] == options["expect"], "unexpected final host text")
+            if r.get("measurement_version", 0) >= 2:
+                if "learning" in options:
+                    require(r.get("learning_enabled") == (options["learning"] == "1"), "unexpected learning mode")
+                if options.get("testdata") == "isolated":
+                    require(r.get("isolated_test_data") is True, "test database not isolated")
+                if options.get("taps") == "1" and re.fullmatch(r"[a-z_<~]+", options.get("keys", "")):
+                    letters = sum("a" <= c <= "z" for c in options["keys"])
+                    require(r.get("release_ms", {}).get("count") == r["cycles"] * letters, "missing letter releases")
+                require(r["dispatched_tokens"] == r["cycles"] * r["keys"], "incomplete token count")
+                require(r["ready_to_last_host_check_s"] >= float(options.get("soak", 0)), "short measured soak")
+                if options.get("lm", "1") != "0":
+                    require(r["model_state_at_first_key"] == int(options.get("expect_model", 1)), "model was not ready at first key")
+        else:
+            require(r.get("keys", 0) > 0 and r.get("sentences", 0) > 0, "empty batch")
+            require(r.get("error") == "", "missing replay status or failed batch")
+            if int(options.get("seconds", 0)) == 0:
+                corpus = Path(__file__).resolve().parents[1] / "bench" / "corpus.tsv"
+                lengths = [len(line.split("\t")[1].encode()) + 1 for line in corpus.read_text().splitlines() if "\t" in line]
+                require(bool(lengths), "empty benchmark corpus")
+                requested = int(options.get("keys", 10000))
+                rows = itertools.cycle(lengths) if options.get("loop") == "1" else lengths
+                keys = sentences = 0
+                for length in rows:
+                    keys += length
+                    sentences += 1
+                    if keys >= requested:
+                        break
+                require((r["keys"], r["sentences"]) == (keys, sentences), "incomplete replay corpus")
+            if r.get("replay_counter_version", 0) >= 2:
+                require(r["interrupt_hit_pass"] <= r["timer_fired"] == r["poll_results_discarded"] <= r["polls"],
+                        "inconsistent interrupt counters")
 if "run" not in j:
     print(json.dumps(j, ensure_ascii=False))
     sys.exit(1 if j.get("unexpected_writes") or j.get("unexpected_selection_changes") else 0)

@@ -15,6 +15,7 @@
 @property(nonatomic) BOOL staleInitialCaret;
 @property(nonatomic) NSUInteger committedLayoutBreaks;
 @property(nonatomic) NSTimeInterval wroteAt;
+@property(nonatomic) NSTimeInterval markedAt;
 @end
 @implementation BenchField
 - (NSRange)selectedRange {
@@ -44,6 +45,7 @@
 }
 // IMK and NSTextInputClient use different selector names for this method.
 - (void)setMarkedText:(id)text selectionRange:(NSRange)selection replacementRange:(NSRange)range {
+    self.markedAt=NSProcessInfo.processInfo.systemUptime;
     if([text length]) self.staleInitialCaret=NO;
     [super setMarkedText:text selectedRange:selection replacementRange:range];
 }
@@ -114,7 +116,7 @@ static double percentile(std::vector<double> values) {
     return values[(values.size()-1)*95/100];
 }
 int main(int argc, char **argv) { @autoreleasepool {
-    if(argc!=3) return 2;
+    if(argc!=3 && argc!=4) return 2;
     [NSApplication sharedApplication];
     NSString *expected=[NSString stringWithUTF8String:argv[1]];
     check(![expected isEqual:CassotisSocketPath()] && [expected containsString:@"/cassotis-"],
@@ -134,6 +136,47 @@ int main(int argc, char **argv) { @autoreleasepool {
         [session deactivate]; field.string=@""; field.selectedRange=NSMakeRange(0,0);
         field.hideRange=NO; [session activate:field];
     };
+    if(argc==4 && std::atoi(argv[3])) {
+        const int samples=std::max(1,std::atoi(argv[2]));
+        std::vector<double> marked, firstCandidate, tab, hostCommit;
+        unsigned noTab=0, noMarked=0, noCandidate=0;
+        for(int i=0;i<samples;++i) { @autoreleasepool {
+            blank();
+            letters(session,@"nul");
+            field.markedAt=0;
+            const auto now=[] { return NSProcessInfo.processInfo.systemUptime; };
+            const double edit=now();
+            check(key(session,@"i"),"final edit");
+            if(field.markedAt>=edit) marked.push_back((field.markedAt-edit)*1000);
+            else ++noMarked;
+            bool sawCandidate=false, sawTab=false;
+            do {
+                [session.panel.contentView layoutSubtreeIfNeeded];
+                NSButton *first=button(session.panel.contentView,@"candidate-0");
+                if(!sawCandidate && first.enabled && session.panel.visible) {
+                    firstCandidate.push_back((now()-edit)*1000); sawCandidate=true;
+                }
+                NSButton *suggestion=button(session.panel.contentView,@"candidate-completion");
+                if(!sawTab && suggestion.enabled && session.panel.visible && !suggestion.hidden) {
+                    tab.push_back((now()-edit)*1000); sawTab=true;
+                }
+                if(sawCandidate && sawTab) break;
+                [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.005]];
+            } while(now()-edit<.9);
+            noCandidate+=!sawCandidate;
+            noTab+=!sawTab;
+            const double press=now();
+            check(key(session,@" ",kVK_Space) && [field.string isEqual:@"努力"] && field.wroteAt>=press,"host commit");
+            hostCommit.push_back((field.wroteAt-press)*1000);
+        }}
+        auto p95=[](const auto& v) { return v.empty()?0.:percentile(v); };
+        std::printf("{\"measurement_version\":2,\"backend\":\"coreml\",\"samples\":%d,\"missing_marked\":%u,"
+            "\"missing_candidate\":%u,\"missing_tab\":%u,\"key_to_marked_p95_ms\":%.3f,\"key_to_candidate_p95_ms\":%.3f,"
+            "\"key_to_tab_p95_ms\":%.3f,\"space_to_host_p95_ms\":%.3f}\n",
+            samples,noMarked,noCandidate,noTab,p95(marked),p95(firstCandidate),p95(tab),p95(hostCommit));
+        [session deactivate];
+        return noCandidate || noMarked ? 1 : 0;
+    }
     blank(); letters(session,@"nuli");
     NSButton *completion=button(session.panel.contentView,@"candidate-completion");
     NSView *footer=completion.superview;

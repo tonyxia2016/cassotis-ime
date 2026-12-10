@@ -6,12 +6,13 @@ unit nc_one_key_rerank_host;
 
 interface
 
-uses Classes, SyncObjs, nc_types, nc_char_lm, nc_engine_intf;
+uses Classes, SyncObjs, nc_types, nc_char_lm, nc_engine_intf, nc_lm_trace;
 
 type
     TncOneKeyRerankTask = record
         dictionary_variant: TncDictionaryVariant;
         context_id, context_instance_id, generation_id: QWord;
+        trace: TncLmTraceId;
         request: TncOneKeyRerankRequest;
     end;
 
@@ -133,6 +134,11 @@ begin
         begin
             FWakeup.WaitFor(250);
             Continue;
+        end;
+        if nc_lm_tracing then
+        begin
+            nc_lm_current := finished.task.trace;
+            nc_lm_event(nc_lm_current, 'start');
         end;
         finished.chosen := finished.task.request.incumbent;
         try

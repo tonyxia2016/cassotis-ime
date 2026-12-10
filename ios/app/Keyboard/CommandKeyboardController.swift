@@ -117,6 +117,8 @@ class CommandKeyboardController: UIInputViewController {
   static let engine = EngineBridge()
   private static var engineState = 0  // 0 closed, 1 opening, 2 open, 3 failed
   private static var engineError = ""
+  private static var openUserDictionary = ""
+  private static var isolatedLearning = false
   private static var marks: [Mark] = []
 
   private var pollTimer: Timer?
@@ -627,11 +629,18 @@ class CommandKeyboardController: UIInputViewController {
     Self.engineState = 1
     EngineBridge.applyMemoryPolicy(options)
     let resources = resourceDirectory
-    let data = Self.dataDirectory
+    let isolated = options["testdata"] == "isolated"
+    let data = isolated
+      ? FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path
+      : Self.dataDirectory
     // Typing opens with no options and gets the mode it left; a run starts in
     // Chinese, whatever the phone was last used for.
     let mode = options.isEmpty ? Self.rememberedMode : 0
     Self.thread.run {
+      if isolated {
+        do { try FileManager.default.createDirectory(atPath: data, withIntermediateDirectories: true) }
+        catch { Self.engineError = error.localizedDescription; Self.engineState = 3; return }
+      }
       let dictionary = resources + "/dict_sc.db"
       let user = learning ? data + "/user_dict.db" : ""
       if let error = Self.engine.openDictionary(
@@ -642,11 +651,13 @@ class CommandKeyboardController: UIInputViewController {
         NSLog("engine open failed: %@", error)
         return
       }
+      Self.openUserDictionary = user
+      Self.isolatedLearning = isolated
       Self.engineState = 2
       if let settings = Self.engine.settings() {
         DispatchQueue.main.async { self.updatePredictionSetting(settings.predictionEnabled) }
       }
-      if learning { DispatchQueue.main.async { self.learningDictionaryOpened() } }
+      if learning && !isolated { DispatchQueue.main.async { self.learningDictionaryOpened() } }
       if mode != 0 { Self.engine.setInputMode(Int32(mode)) }
       Self.mark("engineOpen")
       NSLog("cassotis engine open, footprint %.1f MB", Double(EngineBridge.footprint()) / 1_048_576)
@@ -689,7 +700,7 @@ class CommandKeyboardController: UIInputViewController {
     let digit = text.count == 1 && text.unicodeScalars.allSatisfy { ("0"..."9").contains($0) }
     let context = contextForKey()
     let preceding = text == "." && preedit.isEmpty ? precedingDigit() : 0
-    let sentAt = CFAbsoluteTimeGetCurrent()  // the key's release, for mode=type's measure
+    let sentAt = ProcessInfo.processInfo.systemUptime  // the key's release, for mode=type's measure
     let measure = measuring && Self.isPinyinLetter(text)
     withEngine(interruptsPoll: edits) {
       Self.syncContext(context)
@@ -711,7 +722,7 @@ class CommandKeyboardController: UIInputViewController {
           self.textDocumentProxy.insertText(text)
           self.documentDidChange()
         }
-        if measure { self.releaseTimes.append((CFAbsoluteTimeGetCurrent() - sentAt) * 1000) }
+        if measure { self.recordRelease(sentAt, sequence: sequence) }
       }
       if result.pending { self.pollWhenIdle() }
     }
@@ -896,6 +907,7 @@ class CommandKeyboardController: UIInputViewController {
           self.pollsDropped += 1
           return
         }
+        if self.measuring { self.measuredPollSequence = self.inputSequence }
         self.pollsApplied += 1
         self.apply(result)
         if result.pending { self.pollAgain(attempt) }
@@ -949,11 +961,12 @@ class CommandKeyboardController: UIInputViewController {
   /// nothing of it was ever drawn.
   private final class Speculation {
     let text: String
+    let sequence: UInt64
     var result: CassotisKeyResult?
     var passThrough = false
     var released = false
-    var releasedAt: CFAbsoluteTime = 0
-    init(text: String) { self.text = text }
+    var releasedAt: TimeInterval = 0
+    init(text: String, sequence: UInt64) { self.text = text; self.sequence = sequence }
   }
   private var speculations: [Speculation] = []
   /// Off for a run that measures the plain path (spec=0).
@@ -961,6 +974,43 @@ class CommandKeyboardController: UIInputViewController {
   /// mode=type's measurements: release-to-drawn times of letters, and polls.
   private var measuring = false
   private var releaseTimes: [Double] = []
+  private var frameSamples: [Double] = [], measuredModelFrames: [Double] = [], measuredTabFrames: [Double] = []
+  private var frameReplacements = 0
+  private var pendingFrame: (sequence: UInt64, released: Double)?
+  private var keyOrigin: (sequence: UInt64, released: Double)?
+  private var modelSampleSequence: UInt64?, tabSampleSequence: UInt64?
+  private var measuredPollSequence: UInt64?
+
+  private func recordRelease(_ released: Double, sequence: UInt64) {
+    releaseTimes.append((ProcessInfo.processInfo.systemUptime - released) * 1000)
+    guard sequence == inputSequence else { frameReplacements += 1; return }
+    if pendingFrame != nil { frameReplacements += 1 }
+    pendingFrame = (sequence, released)
+    keyOrigin = pendingFrame
+  }
+
+  @objc private func measureDisplayFrame() {
+    guard measuring, let keyOrigin, keyOrigin.sequence == inputSequence else {
+      if pendingFrame != nil { pendingFrame = nil; frameReplacements += 1 }
+      return
+    }
+    if pendingFrame != nil || modelSampleSequence != inputSequence || tabSampleSequence != inputSequence {
+      view.layoutIfNeeded()
+    }
+    let now = ProcessInfo.processInfo.systemUptime
+    if let sample = pendingFrame {
+      frameSamples.append((now - sample.released) * 1000)
+      pendingFrame = nil
+    }
+    if measuredPollSequence == inputSequence, modelSampleSequence != inputSequence, !shownCandidates.isEmpty {
+      measuredModelFrames.append((now - keyOrigin.released) * 1000)
+      modelSampleSequence = inputSequence
+    }
+    if tabSampleSequence != inputSequence, !shownCompletion.isEmpty {
+      measuredTabFrames.append((now - keyOrigin.released) * 1000)
+      tabSampleSequence = inputSequence
+    }
+  }
   private var predictionTapTime: TimeInterval?
   private var predictionDrawTimes: [Double] = []
   private var predictionObserveTimes: [Double] = []
@@ -982,7 +1032,7 @@ class CommandKeyboardController: UIInputViewController {
     guard Self.speculates, !forward, Self.engineState == 2, Self.rememberedMode == 0,
       Self.isPinyinLetter(text)
     else { return }
-    let speculation = Speculation(text: text)
+    let speculation = Speculation(text: text, sequence: inputSequence)
     speculations.append(speculation)
     let context = contextForKey()
     Self.thread.run(interruptsPoll: true) {
@@ -1011,7 +1061,7 @@ class CommandKeyboardController: UIInputViewController {
       return
     }
     speculation.released = true
-    speculation.releasedAt = CFAbsoluteTimeGetCurrent()
+    speculation.releasedAt = ProcessInfo.processInfo.systemUptime
     if speculation.result != nil { finishSpeculation(speculation) }
   }
 
@@ -1024,7 +1074,7 @@ class CommandKeyboardController: UIInputViewController {
       documentDidChange()
     }
     if measuring {
-      releaseTimes.append((CFAbsoluteTimeGetCurrent() - speculation.releasedAt) * 1000)
+      recordRelease(speculation.releasedAt, sequence: speculation.sequence)
     }
     if result.pending { pollWhenIdle() }
   }
@@ -1337,7 +1387,10 @@ class CommandKeyboardController: UIInputViewController {
     let cycles = max(1, min(10000, Int(options["cycles"] ?? "") ?? 1))
     let testField = textDocumentProxy.hasText ? nil : predictionDocumentID()
     let minDuration = max(0, min(3600, Double(options["soak"] ?? "") ?? 0))
-    var completed = 0, mismatches = 0
+    var completed = 0, mismatches = 0, dispatched = 0
+    var firstKeyTime: Double?, lastHostCheck: Double?
+    var modelAtStart: Int32 = -2
+    var minAvailable = EngineBridge.available()
     var footprintSamples: [Double] = []
     var lastSample = started - 60
     predictionTapTime = nil
@@ -1351,6 +1404,17 @@ class CommandKeyboardController: UIInputViewController {
     Self.speculates = options["spec"] != "0"
     measuring = true
     releaseTimes = []
+    frameSamples = []
+    pendingFrame = nil
+    frameReplacements = 0
+    measuredModelFrames = []
+    measuredTabFrames = []
+    keyOrigin = nil
+    modelSampleSequence = nil
+    measuredPollSequence = nil
+    tabSampleSequence = nil
+    let link = CADisplayLink(target: self, selector: #selector(measureDisplayFrame))
+    link.add(to: .main, forMode: .common)
     pollsApplied = 0
     pollsDropped = 0
     let debug = options["debug"] == "1"
@@ -1377,12 +1441,14 @@ class CommandKeyboardController: UIInputViewController {
         if let expected = options["expect"], !expected.isEmpty {
           let matches = textDocumentProxy.documentContextBeforeInput == expected
             && (textDocumentProxy.documentContextAfterInput ?? "").isEmpty && preedit.isEmpty
+          lastHostCheck = clock.systemUptime
           if !matches { mismatches += 1 }
           if clock.systemUptime - lastSample >= 60 {
+            minAvailable = min(minAvailable, EngineBridge.available())
             footprintSamples.append(Double(EngineBridge.footprint()) / 1_048_576)
             lastSample = clock.systemUptime
           }
-          if matches && (completed < cycles || clock.systemUptime - started < minDuration) {
+          if matches && (completed < cycles || clock.systemUptime - (firstKeyTime ?? clock.systemUptime) < minDuration) {
             // The benchmark owns exactly these characters in its empty test field.
             guard let testField, testField == predictionDocumentID(),
               (textDocumentProxy.selectedText ?? "").isEmpty else { finish(); return }
@@ -1397,6 +1463,8 @@ class CommandKeyboardController: UIInputViewController {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { finish() }
         return
       }
+      if firstKeyTime == nil { firstKeyTime = clock.systemUptime }
+      dispatched += 1
       let token = tokens[position]
       let cursorKeys = [
         "{left}": "ArrowLeft", "{right}": "ArrowRight", "{up}": "ArrowUp", "{down}": "ArrowDown",
@@ -1456,12 +1524,19 @@ class CommandKeyboardController: UIInputViewController {
       DispatchQueue.main.asyncAfter(deadline: .now() + pace) { step(position + 1) }
     }
     func finish() {
+      link.invalidate()
       let attributes = try? FileManager.default.attributesOfItem(
-        atPath: Self.dataDirectory + "/user_dict.db")
+        atPath: Self.openUserDictionary)
       let size = (attributes?[.size] as? NSNumber)?.intValue ?? -1
       let result = lastResult
       var report: [String: Any] = [
-        "label": label, "keys": tokens.count,
+        "measurement_version": 2, "label": label, "keys": tokens.count,
+        "dispatched_tokens": dispatched, "requested_cycles": cycles,
+        "learning_enabled": !Self.openUserDictionary.isEmpty, "isolated_test_data": Self.isolatedLearning,
+        "model_state_at_first_key": modelAtStart, "ready_to_last_host_check_s": lastHostCheck.map { $0 - (firstKeyTime ?? $0) } ?? 0,
+        "available_min_mb": Double(minAvailable) / 1_048_576, "thermal_state": clock.thermalState.rawValue,
+        "low_power": clock.isLowPowerModeEnabled, "frame_replaced": frameReplacements,
+        "frame_pending_at_end": pendingFrame != nil,
         "cycles": completed, "mismatches": mismatches, "elapsed_s": clock.systemUptime - started,
         "footprint_samples_mb": footprintSamples,
         "prediction_mode": result.predictionMode, "candidate_revision": result.revision, "input_sequence": inputSequence,
@@ -1484,11 +1559,19 @@ class CommandKeyboardController: UIInputViewController {
           report[name] = ["n": values.count, "cold": samples[0], "p95": values[(values.count - 1) * 95 / 100]]
         }
       }
+      for (name, samples) in [("release_to_next_layout_frame_ms", frameSamples),
+                              ("edit_to_model_layout_frame_ms", measuredModelFrames),
+                              ("edit_to_tab_layout_frame_ms", measuredTabFrames)] {
+        let xs = samples.sorted()
+        report[name] = ["n": xs.count, "p50": xs.isEmpty ? 0 : xs[(xs.count - 1) / 2],
+                        "p95": xs.isEmpty ? 0 : xs[(xs.count - 1) * 95 / 100],
+                        "p99": xs.isEmpty ? 0 : xs[(xs.count - 1) * 99 / 100]]
+      }
       let times = releaseTimes.sorted()
       if !times.isEmpty {
         let at = { (q: Double) in times[min(times.count - 1, Int(Double(times.count) * q))] }
         report["release_ms"] = [
-          "count": times.count, "p50": at(0.5), "p95": at(0.95), "max": times.last!,
+          "count": times.count, "p50": at(0.5), "p95": at(0.95), "p99": at(0.99), "max": times.last!,
         ]
       }
       report.merge(typeReport()) { _, added in added }
@@ -1502,6 +1585,7 @@ class CommandKeyboardController: UIInputViewController {
         if debug { Self.engine.setDebugMode(false) }
         let state = Self.engine.wait(forModel: 0)
         report["model_state"] = state
+        report["model_metrics_v1"] = Self.engine.endModelCounters()
         report["mode"] = Self.engine.inputMode()
         report["phrases"] = Self.engine.phraseCount()
         if let s = Self.engine.settings() {
@@ -1535,7 +1619,8 @@ class CommandKeyboardController: UIInputViewController {
         DispatchQueue.main.async { self.updatePredictionSetting(settings.predictionEnabled) }
       }
       if debug { Self.engine.setDebugMode(true) }
-      if options["lm"] != "0" { _ = Self.engine.wait(forModel: 180_000) }
+      if options["lm"] != "0" { modelAtStart = Self.engine.wait(forModel: 180_000) }
+      Self.engine.beginModelCounters()
       DispatchQueue.main.async {
         if options["hostedit"]?.hasPrefix("note-") == true {
           // Removing the in-band test command can leave a cached empty paragraph.

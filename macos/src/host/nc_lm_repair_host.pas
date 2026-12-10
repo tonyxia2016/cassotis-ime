@@ -108,7 +108,7 @@ type
 
 implementation
 
-uses Math, nc_types, nc_char_lm, nc_platform_compat, fpjson, jsonparser, nc_char_lm_host, nc_io_compat, nc_runtime_paths, nc_lm_runtime;
+uses Math, nc_types, nc_char_lm, nc_platform_compat, fpjson, jsonparser, nc_char_lm_host, nc_io_compat, nc_runtime_paths, nc_lm_runtime, nc_lm_trace;
 
 type TncLmRepairLoader = class(TThread)
     private FOwner: TncLmRepairHost;
@@ -256,7 +256,7 @@ begin
         end;
         m_ready := True;
         if GetEnvironmentVariable('CASSOTIS_CHAR_LM_PROFILE') = '1' then
-            WriteLn(StdErr, '[INFO] lm-repair ready; shared character model; runtime=' + runtime);
+            nc_lm_write_line(UTF8Encode('[INFO] lm-repair ready; shared character model; runtime=' + runtime));
     except
         on E: Exception do m_error := E.Message;
     end;
@@ -439,6 +439,7 @@ begin
     end;
     offsets[Length(syllables)] := Length(allowed);
     context := context + code_point_text(m_draft) + draft_text + code_point_text(m_sep);
+    if nc_lm_tracing then nc_lm_trace_native(m_module);
     m_run_lock.Acquire;
     try
         if (Length(candidates) > 0) and (keep > 0) and Assigned(m_correct_with) then
