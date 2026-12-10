@@ -45,7 +45,7 @@ implementation
 
 type
     TncTraditionalCharLm = class(TInterfacedObject, IncCharLm, IncCharLmNext, IncCharLmQuery,
-        IncCharLmContinue)
+        IncCharLmContinue, IncCharLmContinueThreshold)
     private
         m_model: IncCharLm;
     public
@@ -63,6 +63,8 @@ type
             out logp: TArray<Single>; out query_logp: TArray<Single>): Integer;
         function continue_text(const context, text: string; const max_chars: Integer;
             out chars: TArray<string>; out logp: TArray<Single>): Integer;
+        function continue_text_threshold(const context, text: string; const max_chars: Integer;
+            const min_probability: Double; out chars: TArray<string>; out logp: TArray<Single>): Integer;
     end;
 
 function find_code(const codes: array of Word; const code: Word): Integer;
@@ -226,16 +228,27 @@ end;
 
 function TncTraditionalCharLm.continue_text(const context, text: string; const max_chars: Integer;
     out chars: TArray<string>; out logp: TArray<Single>): Integer;
+begin
+    Result := continue_text_threshold(context, text, max_chars, 0, chars, logp);
+end;
+
+function TncTraditionalCharLm.continue_text_threshold(const context, text: string; const max_chars: Integer;
+    const min_probability: Double; out chars: TArray<string>; out logp: TArray<Single>): Integer;
 var
     continuer: IncCharLmContinue;
+    cutoff: IncCharLmContinueThreshold;
     idx: Integer;
 begin
     SetLength(chars, 0);
     SetLength(logp, 0);
-    if not Supports(m_model, IncCharLmContinue, continuer) then
+    if (min_probability > 0) and Supports(m_model, IncCharLmContinueThreshold, cutoff) then
+        Result := cutoff.continue_text_threshold(nc_traditional_to_simplified(context),
+            nc_traditional_to_simplified(text), max_chars, min_probability, chars, logp)
+    else if Supports(m_model, IncCharLmContinue, continuer) then
+        Result := continuer.continue_text(nc_traditional_to_simplified(context),
+            nc_traditional_to_simplified(text), max_chars, chars, logp)
+    else
         Exit(-1);
-    Result := continuer.continue_text(nc_traditional_to_simplified(context),
-        nc_traditional_to_simplified(text), max_chars, chars, logp);
     for idx := 0 to Min(Result, Length(chars)) - 1 do
     begin
         chars[idx] := written_to_traditional(chars[idx]);

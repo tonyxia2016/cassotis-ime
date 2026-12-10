@@ -62,6 +62,7 @@ procedure nc_lm_score; cdecl; external;
 procedure nc_lm_score_next; cdecl; external;
 procedure nc_lm_score_next_query; cdecl; external;
 procedure nc_lm_continue; cdecl; external;
+procedure nc_lm_continue_threshold; cdecl; external;
 procedure nc_lm_correct; cdecl; external;
 procedure nc_lm_correct_with; cdecl; external;
 {$ENDIF}
@@ -75,6 +76,7 @@ begin
     if name = 'nc_lm_score' then Exit(@nc_lm_score);
     if name = 'nc_lm_score_next' then Exit(@nc_lm_score_next);
     if name = 'nc_lm_score_next_query' then Exit(@nc_lm_score_next_query);
+    if name = 'nc_lm_continue_threshold' then Exit(@nc_lm_continue_threshold);
     if name = 'nc_lm_continue' then Exit(@nc_lm_continue);
     if name = 'nc_lm_correct' then Exit(@nc_lm_correct);
     if name = 'nc_lm_correct_with' then Exit(@nc_lm_correct_with);

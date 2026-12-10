@@ -2,6 +2,7 @@
 // a file (context TAB text TAB text ...), writes one JSON line per case.
 #include <dlfcn.h>
 #include <chrono>
+#include <bit>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -14,6 +15,7 @@ using Create = void* (*)(const char*, int, char*, int);
 using Destroy = void (*)(void*);
 using ScoreNext = int (*)(void*, const char16_t*, const char16_t* const*, int, int, int, float*,
     const int*, int, int, uint32_t*, float*, int, char*, int);
+using ContinueThreshold = int (*)(void*, const char16_t*, const char16_t*, int, double, char16_t*, int, float*, int, char*, int);
 using Continue = int (*)(void*, const char16_t*, const char16_t*, int, char16_t*, int, float*, int, char*, int);
 
 static std::u16string Utf16(const std::string& s) {
@@ -62,15 +64,19 @@ static double Now() {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 4) { std::fprintf(stderr, "usage: lmtest LIB MODEL_DIR CASES [threads] [timeout_ms] [top_k]\n"); return 2; }
+    if (argc < 4) { std::fprintf(stderr, "usage: lmtest LIB MODEL_DIR CASES [threads] [timeout_ms] [top_k] [max_chars] [min_probability]\n"); return 2; }
     const int threads = argc > 4 ? std::atoi(argv[4]) : 8;
     const int timeout_ms = argc > 5 ? std::atoi(argv[5]) : 0;
     const int top_k = argc > 6 ? std::atoi(argv[6]) : 8;
+    const int maxChars = argc > 7 ? std::atoi(argv[7]) : 6;
+    if (maxChars < 1 || maxChars > 16) return 2;
     void* lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!lib) { std::fprintf(stderr, "%s\n", dlerror()); return 1; }
     auto create = reinterpret_cast<Create>(dlsym(lib, "nc_lm_create"));
     auto destroy = reinterpret_cast<Destroy>(dlsym(lib, "nc_lm_destroy"));
     auto score_next = reinterpret_cast<ScoreNext>(dlsym(lib, "nc_lm_score_next"));
+    auto cutoff = reinterpret_cast<ContinueThreshold>(dlsym(lib, "nc_lm_continue_threshold"));
+    if (argc > 8 && !cutoff) return 2;
     auto cont = reinterpret_cast<Continue>(dlsym(lib, "nc_lm_continue"));
     char error[1024] = {};
     double t0 = Now();
@@ -107,7 +113,9 @@ int main(int argc, char** argv) {
         char16_t buffer[64] = {};
         float cont_logp[16] = {};
         double t2 = Now();
-        int produced = cont(h, context.c_str(), texts[0].c_str(), 6, buffer, 64, cont_logp, timeout_ms, error, sizeof(error));
+        int produced = argc > 8 ? cutoff(h, context.c_str(), texts[0].c_str(), maxChars, std::stod(argv[8]),
+            buffer, 64, cont_logp, timeout_ms, error, sizeof(error)) :
+            cont(h, context.c_str(), texts[0].c_str(), maxChars, buffer, 64, cont_logp, timeout_ms, error, sizeof(error));
         double cont_ms = Now() - t2;
         std::printf("{\"i\":%d,\"scored\":%d,\"score_ms\":%.3f,\"cont_ms\":%.3f,\"logp\":[", index, scored, score_ms, cont_ms);
         for (int i = 0; i < count; ++i) std::printf("%s%.4f", i ? "," : "", scored > i ? logp[i] : 0.0f);
@@ -115,6 +123,9 @@ int main(int argc, char** argv) {
         for (int i = 0; i < top_k; ++i)
             std::printf("%s[\"%s\",%.4f]", i ? "," : "", scored > 0 && next_cp[i] ? Utf8(next_cp[i]).c_str() : "", next_logp[i]);
         std::printf("],\"cont\":\"%s\",\"cont_n\":%d", produced > 0 ? Utf8(buffer).c_str() : "", produced);
+        std::printf(",\"cont_logp_bits\":[");
+        for (int i = 0; i < produced; ++i) std::printf("%s%u", i ? "," : "", std::bit_cast<uint32_t>(cont_logp[i]));
+        std::printf("]");
         if (scored < 0 || produced < 0) {
             std::string e(error);
             for (auto& c : e) if (c == '"' || c == '\\') c = '\'';

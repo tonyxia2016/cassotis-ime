@@ -12,7 +12,7 @@ interface
 
 uses SysUtils, Math, nc_one_key_completion_gbdt, nc_tab_continuation_gbdt,
     nc_short_context_gbdt, nc_long_choice_gbdt, nc_word_frequency_evidence,
-    nc_short_context_detail_gbdt, nc_short_with_context_gbdt, nc_platform_compat, nc_types;
+    nc_short_context_detail_gbdt, nc_short_with_context_gbdt, nc_platform_compat, nc_types, nc_cache_policy;
 
 type
     TncStringTraceProc = procedure(const text: string);
@@ -60,6 +60,12 @@ type
         ['{4E8B2D71-93C6-4A5F-B0E2-7D1C5A9F3E68}']
         function continue_text(const context, text: string; const max_chars: Integer;
             out chars: TArray<string>; out logp: TArray<Single>): Integer;
+    end;
+
+    IncCharLmContinueThreshold = interface
+        ['{CBCE244F-A58B-4901-8346-75CDA482B712}']
+        function continue_text_threshold(const context, text: string; const max_chars: Integer;
+            const min_probability: Double; out chars: TArray<string>; out logp: TArray<Single>): Integer;
     end;
 
     { A continuation proposed for Tab: the kept base prefix (top1 or top2 minus
@@ -730,16 +736,21 @@ function nc_char_lm_extend_continuation(const model: IncCharLm; const context,
     text: string; const min_probability: Double): string;
 var
     continuer: IncCharLmContinue;
+    cutoff: IncCharLmContinueThreshold;
     chars: TArray<string>;
     logp: TArray<Single>;
     produced, idx: Integer;
 begin
     Result := '';
-    if (model = nil) or (text = '') or (not model.char_lm_ready) or
-        (not Supports(model, IncCharLmContinue, continuer)) then
+    if (model = nil) or (text = '') or (not model.char_lm_ready) then
         Exit;
-    produced := continuer.continue_text(context, text, c_char_lm_tab_extend_max_chars,
-        chars, logp);
+    if g_tab_early_stop and Supports(model, IncCharLmContinueThreshold, cutoff) then
+        produced := cutoff.continue_text_threshold(context, text, c_char_lm_tab_extend_max_chars,
+            min_probability, chars, logp)
+    else if Supports(model, IncCharLmContinue, continuer) then
+        produced := continuer.continue_text(context, text, c_char_lm_tab_extend_max_chars, chars, logp)
+    else
+        Exit;
     for idx := 0 to Min(produced, Min(Length(chars), Length(logp))) - 1 do
     begin
         if (chars[idx] = '') or (Exp(logp[idx]) < min_probability) then

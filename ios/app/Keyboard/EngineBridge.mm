@@ -121,6 +121,7 @@ static CassotisKeyResult *wrap(const Result &r) {
     // The Tab completion's model work in the background: the longer continuation
     // and the rerank of the one shown, which polls bring in (acceptCompletion).
     cassotis_core_set_option("char_lm_async", number(@"async", 1));
+    cassotis_core_set_option("tab_early_stop", number(@"tab_early_stop", 1));
     cassotis_core_set_option("deterministic_search", number(@"det", 0));
 }
 

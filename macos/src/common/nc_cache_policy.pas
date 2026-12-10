@@ -30,6 +30,7 @@ var
     g_prewarm_short_lookups: Boolean = True;
     // Ignore the engine's wall-clock budgets, so that two runs differ only by their
     // settings and not by how busy the machine was. For measurements only.
+    g_tab_early_stop: Boolean = True;
     g_deterministic_search: Boolean = False;
     // Off reproduces FPC's growing TQueue, to prove the fix changes nothing else.
     g_compact_queues: Boolean = True;
@@ -53,6 +54,7 @@ function nc_cache_limit(const desktop_limit: Integer): Integer;
 function nc_dequeue(const queue: TQueue<string>): string;
 
 implementation
+uses SysUtils;
 
 function nc_cache_limit(const desktop_limit: Integer): Integer;
 begin
@@ -68,4 +70,6 @@ begin
         queue.TrimExcess;
 end;
 
+initialization
+    g_tab_early_stop := GetEnvironmentVariable('CASSOTIS_TAB_EARLY_STOP') <> '0';
 end.

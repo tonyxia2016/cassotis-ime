@@ -21,7 +21,7 @@ uses SysUtils, Classes, SyncObjs, Dynlibs, nc_platform_compat, Generics.Collecti
 
 type
     TncCharLmHost = class(TInterfacedObject, IncCharLm, IncCharLmNext, IncCharLmQuery,
-        IncCharLmContinue)
+        IncCharLmContinue, IncCharLmContinueThreshold)
     private type
         TScoreTexts = function(handle: Pointer; context: PWideChar; texts: PPWideChar;
             count, min_count, max_nodes: Integer; out_logp: PSingle; timeout_ms: Integer;
@@ -38,6 +38,9 @@ type
         TContinueText = function(handle: Pointer; context, prefix: PWideChar;
             max_chars: Integer; out_text: PWideChar; out_capacity: Integer; out_logp: PSingle;
             timeout_ms: Integer; error_text: PAnsiChar; capacity: Integer): Integer; cdecl;
+        TContinueThreshold = function(handle: Pointer; context, prefix: PWideChar;
+            max_chars: Integer; min_probability: Double; out_text: PWideChar; out_capacity: Integer; out_logp: PSingle;
+            timeout_ms: Integer; error_text: PAnsiChar; capacity: Integer): Integer; cdecl;
         TDestroyModel = procedure(handle: Pointer); cdecl;
     private
         m_directory, m_error: string;
@@ -51,6 +54,7 @@ type
         m_score_next: TScoreTextsNext;
         m_score_query: TScoreTextsQuery;
         m_continue: TContinueText;
+        m_continue_threshold: TContinueThreshold;
         m_destroy: TDestroyModel;
         m_gate: TCriticalSection;
         m_plain_gate: TCriticalSection;
@@ -77,7 +81,7 @@ type
             const query_chars: TArray<string>; const query_count: Integer;
             out logp: TArray<Single>; out next_chars: TArray<string>;
             out next_logp, query_logp: TArray<Single>): Integer;
-        function run_continue(const context, text: string; const max_chars: Integer;
+        function run_continue(const context, text: string; const max_chars: Integer; const min_probability: Double;
             out chars: TArray<string>; out logp: TArray<Single>): Integer;
     public
         // intra_threads <= 0 uses nc_shared_lm_threads.
@@ -115,8 +119,10 @@ type
             out query_logp: TArray<Single>): Integer;
         function continue_text(const context, text: string; const max_chars: Integer;
             out chars: TArray<string>; out logp: TArray<Single>): Integer;
+        function continue_text_threshold(const context, text: string; const max_chars: Integer;
+            const min_probability: Double; out chars: TArray<string>; out logp: TArray<Single>): Integer;
         function continue_text_background(const context, text: string;
-            const max_chars: Integer; out chars: TArray<string>;
+            const max_chars: Integer; const min_probability: Double; out chars: TArray<string>;
             out logp: TArray<Single>): Integer;
         { The same model for a background worker (see the unit comment). }
         function background_view: IncCharLm;
@@ -176,7 +182,8 @@ type
         constructor Create(const owner: TncCharLmHost);
     end;
 
-    TncCharLmBackgroundView = class(TInterfacedObject, IncCharLm, IncCharLmNext, IncCharLmQuery, IncCharLmContinue)
+    TncCharLmBackgroundView = class(TInterfacedObject, IncCharLm, IncCharLmNext, IncCharLmQuery,
+        IncCharLmContinue, IncCharLmContinueThreshold)
     private
         m_host: TncCharLmHost;
         m_keep: IncCharLm;
@@ -195,6 +202,8 @@ type
             out logp: TArray<Single>; out query_logp: TArray<Single>): Integer;
         function continue_text(const context, text: string; const max_chars: Integer;
             out chars: TArray<string>; out logp: TArray<Single>): Integer;
+        function continue_text_threshold(const context, text: string; const max_chars: Integer;
+            const min_probability: Double; out chars: TArray<string>; out logp: TArray<Single>): Integer;
     end;
 
 constructor TncCharLmBackgroundView.Create(const host: TncCharLmHost);
@@ -236,7 +245,13 @@ end;
 function TncCharLmBackgroundView.continue_text(const context, text: string;
     const max_chars: Integer; out chars: TArray<string>; out logp: TArray<Single>): Integer;
 begin
-    Result := m_host.continue_text_background(context, text, max_chars, chars, logp);
+    Result := m_host.continue_text_background(context, text, max_chars, 0, chars, logp);
+end;
+
+function TncCharLmBackgroundView.continue_text_threshold(const context, text: string;
+    const max_chars: Integer; const min_probability: Double; out chars: TArray<string>; out logp: TArray<Single>): Integer;
+begin
+    Result := m_host.continue_text_background(context, text, max_chars, min_probability, chars, logp);
 end;
 
 procedure log_model_state(const message_text: string);
@@ -413,6 +428,7 @@ begin
         m_score := TScoreTexts(nc_lm_symbol(m_module, 'nc_lm_score'));
         m_score_next := TScoreTextsNext(nc_lm_symbol(m_module, 'nc_lm_score_next'));
         m_continue := TContinueText(nc_lm_symbol(m_module, 'nc_lm_continue'));
+        m_continue_threshold := TContinueThreshold(nc_lm_symbol(m_module, 'nc_lm_continue_threshold'));
         m_score_query := TScoreTextsQuery(nc_lm_symbol(m_module, 'nc_lm_score_next_query'));
         if not Assigned(m_score) or not Assigned(m_destroy) then
             raise EInvalidOp.Create('Character LM runtime must be rebuilt');
@@ -650,7 +666,7 @@ begin
         SetLength(logp, Result);
 end;
 
-function TncCharLmHost.run_continue(const context, text: string; const max_chars: Integer;
+function TncCharLmHost.run_continue(const context, text: string; const max_chars: Integer; const min_probability: Double;
     out chars: TArray<string>; out logp: TArray<Single>): Integer;
 var
     buffer: TArray<WideChar>;
@@ -666,8 +682,12 @@ begin
     if nc_lm_tracing then nc_lm_trace_native(m_module);
     SetLength(buffer, 2 * max_chars + 1);
     SetLength(logp, max_chars);
-    produced := m_continue(m_handle, PWideChar(context), PWideChar(text), max_chars,
-        @buffer[0], Length(buffer), @logp[0], m_timeout_ms, @error_text[0], Length(error_text));
+    if (min_probability > 0) and Assigned(m_continue_threshold) then
+        produced := m_continue_threshold(m_handle, PWideChar(context), PWideChar(text), max_chars,
+            min_probability, @buffer[0], Length(buffer), @logp[0], m_timeout_ms, @error_text[0], Length(error_text))
+    else
+        produced := m_continue(m_handle, PWideChar(context), PWideChar(text), max_chars,
+            @buffer[0], Length(buffer), @logp[0], m_timeout_ms, @error_text[0], Length(error_text));
     if produced < 0 then
     begin
         SetLength(logp, 0);
@@ -697,6 +717,12 @@ end;
 function TncCharLmHost.continue_text(const context, text: string; const max_chars: Integer;
     out chars: TArray<string>; out logp: TArray<Single>): Integer;
 begin
+    Result := continue_text_threshold(context, text, max_chars, 0, chars, logp);
+end;
+
+function TncCharLmHost.continue_text_threshold(const context, text: string; const max_chars: Integer;
+    const min_probability: Double; out chars: TArray<string>; out logp: TArray<Single>): Integer;
+begin
     Result := -1;
     SetLength(chars, 0);
     SetLength(logp, 0);
@@ -708,14 +734,14 @@ begin
         InterlockedDecrement(m_foreground_waiting);
     end;
     try
-        Result := run_continue(context, text, max_chars, chars, logp);
+        Result := run_continue(context, text, max_chars, min_probability, chars, logp);
     finally
         m_gate.Release;
     end;
 end;
 
 function TncCharLmHost.continue_text_background(const context, text: string;
-    const max_chars: Integer; out chars: TArray<string>; out logp: TArray<Single>): Integer;
+    const max_chars: Integer; const min_probability: Double; out chars: TArray<string>; out logp: TArray<Single>): Integer;
 begin
     Result := -1;
     SetLength(chars, 0);
@@ -725,7 +751,7 @@ begin
         Sleep(1);
     m_gate.Acquire;
     try
-        Result := run_continue(context, text, max_chars, chars, logp);
+        Result := run_continue(context, text, max_chars, min_probability, chars, logp);
     finally
         m_gate.Release;
     end;

@@ -201,6 +201,8 @@ begin
         g_sqlite_mmap_mib := value
     else if key = 'query_path_on_demand' then
         g_query_path_on_demand := value <> 0
+    else if key = 'tab_early_stop' then
+        g_tab_early_stop := value <> 0
     else if key = 'deterministic_search' then
         g_deterministic_search := value <> 0
     else if key = 'compact_queues' then

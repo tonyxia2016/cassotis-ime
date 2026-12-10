@@ -269,7 +269,12 @@ begin
         runtime_directory, True);
     FLmRepair := FLmRepairHost;
     FEngine.set_long_local_repair(FLmRepair);
+    {$IFDEF CASSOTIS_FIXED_LM_WORK}
+    g_deterministic_search := True;
+    char_lm_host := TncCharLmHost.Create(runtime_directory, True, 0, 0);
+    {$ELSE}
     char_lm_host := TncCharLmHost.Create(runtime_directory, True);
+    {$ENDIF}
     FCharLmHost := char_lm_host;
     FCharLm := char_lm_host;
     FEngine.set_char_lm(FCharLm, True, True);
@@ -277,7 +282,11 @@ begin
     if not g_char_lm_async then
         Exit;
     {$ENDIF}
+    {$IFDEF CASSOTIS_FIXED_LM_WORK}
+    FLocalCompletionHost := TncLocalCompletionHost.Create(0);
+    {$ELSE}
     FLocalCompletionHost := TncLocalCompletionHost.Create;
+    {$ENDIF}
     FLocalCompletionHost.SetCharLm(char_lm_host.background_view);
     FOneKeyRerankHost := TncOneKeyRerankHost.Create(char_lm_host.background_view);
 end;

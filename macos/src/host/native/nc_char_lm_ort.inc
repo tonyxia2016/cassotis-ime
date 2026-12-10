@@ -636,7 +636,7 @@ int CharLmScore(CharLmHandle& h, const char16_t* context, const char16_t* const*
 
 // Greedy continuation over Han characters only; returns the number of characters.
 int CharLmContinue(CharLmHandle& h, const char16_t* context, const char16_t* prefix, int max_chars,
-    std::u16string& text, std::vector<float>& logps, Ort::RunOptions& options) {
+    double min_probability, std::u16string& text, std::vector<float>& logps, Ort::RunOptions& options) {
     auto prefix_ids = CharLmEncode(h, prefix);
     auto context_ids = CharLmEncode(h, context);
     const int64_t fixed = 1 + static_cast<int64_t>(prefix_ids.size()) + max_chars;
@@ -665,6 +665,12 @@ int CharLmContinue(CharLmHandle& h, const char16_t* context, const char16_t* pre
         for (int64_t id = 2; id < h.vocab_size; ++id)
             if (h.continuation_allowed[static_cast<size_t>(id)] && (best < 0 || row[id] > row[best])) best = id;
         if (best < 0) break;
+        // The consumer still compares Pascal Exp(Single) with its Double cutoff.
+        // For a value at the rounding boundary leave that decision to it.
+        if (min_probability > 0) {
+            const auto probability = static_cast<float>(std::exp(static_cast<double>(row[best])));
+            if (std::nextafter(probability, std::numeric_limits<float>::infinity()) < min_probability) break;
+        }
         CharLmAppendUtf16(text, h.code_points[static_cast<size_t>(best - 2)]);
         logps.push_back(row[best]);
         if (step + 1 == max_chars) break;
@@ -1141,14 +1147,14 @@ extern "C" CASSOTIS_EXPORT int nc_lm_score_next_query(void* handle, const char16
 // Greedy Han-only continuation of prefix after context. Writes up to max_chars
 // characters (UTF-16, NUL-terminated) and each character's log-probability
 // under the full distribution. Returns the character count or -1.
-extern "C" CASSOTIS_EXPORT int nc_lm_continue(void* handle, const char16_t* context,
-    const char16_t* prefix, int max_chars, char16_t* out_text, int out_capacity, float* out_logp,
+static int CharLmContinueApi(void* handle, const char16_t* context,
+    const char16_t* prefix, int max_chars, double min_probability, char16_t* out_text, int out_capacity, float* out_logp,
     int timeout_ms, char* error, int capacity) {
     LmCall measure(NC_LM_CONTINUE);
     SetError(error, capacity, "");
     try {
         if (!handle || !prefix || !out_text || !out_logp || max_chars <= 0 || max_chars > 32 ||
-            out_capacity < 2 * max_chars + 1) return -1;
+            out_capacity < 2 * max_chars + 1 || !(min_probability >= 0 && min_probability <= 1)) return -1;
         out_text[0] = u'\0';
         auto& h = *static_cast<CharLmHandle*>(handle);
         std::unique_lock<std::mutex> lock(h.mutex, std::try_to_lock);
@@ -1158,7 +1164,7 @@ extern "C" CASSOTIS_EXPORT int nc_lm_continue(void* handle, const char16_t* cont
         CharLmDeadline deadline(options, timeout_ms);
         std::u16string text;
         std::vector<float> logps;
-        const int produced = CharLmContinue(h, context ? context : u"", prefix, max_chars, text, logps, options);
+        const int produced = CharLmContinue(h, context ? context : u"", prefix, max_chars, min_probability, text, logps, options);
         if (produced < 0) return -1;
         std::copy(text.begin(), text.end(), out_text);
         out_text[text.size()] = u'\0';
@@ -1167,6 +1173,18 @@ extern "C" CASSOTIS_EXPORT int nc_lm_continue(void* handle, const char16_t* cont
     } catch (const std::exception& e) { SetError(error, capacity, ErrorText(e.what())); }
     catch (...) { SetError(error, capacity, "character LM continuation failed"); }
     return -1;
+}
+
+extern "C" CASSOTIS_EXPORT int nc_lm_continue(void* handle, const char16_t* context,
+    const char16_t* prefix, int max_chars, char16_t* out_text, int out_capacity, float* out_logp,
+    int timeout_ms, char* error, int capacity) {
+    return CharLmContinueApi(handle, context, prefix, max_chars, 0, out_text, out_capacity, out_logp, timeout_ms, error, capacity);
+}
+
+extern "C" CASSOTIS_EXPORT int nc_lm_continue_threshold(void* handle, const char16_t* context,
+    const char16_t* prefix, int max_chars, double min_probability, char16_t* out_text, int out_capacity, float* out_logp,
+    int timeout_ms, char* error, int capacity) {
+    return CharLmContinueApi(handle, context, prefix, max_chars, min_probability, out_text, out_capacity, out_logp, timeout_ms, error, capacity);
 }
 
 // Draft correction for the pinyin-conditioned model (see CharLmCorrect). allowed

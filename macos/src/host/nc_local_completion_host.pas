@@ -302,10 +302,26 @@ begin
 end;
 
 function TncLocalCompletionHost.Enqueue(const task: TncLocalCompletionTask): Boolean;
+{$IFDEF CASSOTIS_FIXED_LM_WORK}
+var output: TncLongNeuralCompletionResult; accepted: Boolean; previous: TncLmTraceId;
+{$ENDIF}
 begin
     Result := False;
     if (task.context_id = 0) or (task.request.query_prefix = '') or
         (task.request.top1_anchor_path = '') then Exit;
+    {$IFDEF CASSOTIS_FIXED_LM_WORK}
+    // The fixed-work fixture settles each key before sending the next. Finish
+    // Tab before queuing one-key scoring, so neither can lose the model gate.
+    previous := nc_lm_current;
+    nc_lm_current := task.trace;
+    try
+        accepted := RunTask(task, output);
+        StoreFinished(task, accepted, output);
+    finally
+        nc_lm_current := previous;
+    end;
+    Exit(True);
+    {$ENDIF}
     FLock.Acquire;
     try
         if FCharLm = nil then Exit;
