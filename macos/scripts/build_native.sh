@@ -35,6 +35,7 @@ cp "$ort/libonnxruntime.1.20.1.dylib" "$bin/"
 # see src/host/nc_lm_runtime.pas). It needs no third-party library.
 printf '[C++ %s] Core ML bridge\n' "$arch"
 xcrun clang++ -arch "$arch" -mmacosx-version-min=14.0 -std=c++20 -O2 -g \
+    -DCASSOTIS_LM_FULL_CONTINUATION_ROWS="${CASSOTIS_LM_FULL_CONTINUATION_ROWS:-0}" \
     -fobjc-arc -fmodules -fcxx-modules \
     -Wall -Wextra -Werror -ffp-contract=off -fvisibility=hidden -dynamiclib \
     "$root/src/host/native/nc_char_lm_coreml.mm" \

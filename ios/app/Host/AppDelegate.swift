@@ -376,6 +376,16 @@ final class HostViewController: UIViewController, UITextViewDelegate, WKNavigati
     let data = dataBase.appendingPathComponent("Cassotis", isDirectory: true)
     try? FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
     status.text = "自测中：\(text)"
+    if options["mode"] == "tabrows" {
+      let requests = Bundle.main.path(forResource: "tab_requests", ofType: "tsv") ?? ""
+      let thread = Thread { [self] in
+        finishSelfTest(TabRowsProbe.runModel(plugin + "/char_lm", requests: requests,
+          label: options["label"] ?? "tabrows"))
+      }
+      thread.qualityOfService = .userInitiated
+      thread.start()
+      return
+    }
     if options["mode"] == "mlplan" {
       let url = URL(fileURLWithPath: plugin + "/char_lm/char_lm.mlmodelc")
       let thread = Thread { [self] in

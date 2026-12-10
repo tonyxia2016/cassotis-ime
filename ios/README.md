@@ -122,6 +122,20 @@ CASSOTIS_TIMEOUT=720 ./scripts/device_keyboard.sh swiftui idle "mode=idle second
 
 `device_selftest.sh` 也接受 `mode=mltest`，以及 `mode=mlplan`（用 `MLComputePlan` 看算子派到哪个计算单元；`length` 指定函数）。它们在宿主 App 里跑，不需要先启用键盘。手机连了不止一台时，可用 `CASSOTIS_DEVICE` 指定设备标识。按型号筛选可设 `CASSOTIS_DEVICE_MODEL=iPhone16,1`，持续联想验收用这个值锁定 iPhone 15 Pro。
 
+`mode=tabrows` 在宿主 App 里调用与日用键盘相同的 Core ML 续写入口。预热 3 次后，按固定顺序运行 530 个请求，记录返回文字、各字分数的 32 位值、每次调用时延、图数、转换行数，以及进程的 CPU 时间、能耗和内存。内存峰值包含本次进程加载模型的阶段。键盘扩展的占用和宿主上屏时延要用 `device_keyboard.sh` 另测。
+
+从 `ios/` 构建时，在 `./scripts/build_engine.sh ios` 前设置 `CASSOTIS_LM_FULL_CONTINUATION_ROWS=1` 可取回全行转换，默认值 `0` 只转换续写需要的行。两版使用相同的其余构建选项、模型和词库。每次在同一台设备安装对应的签名包后采样，再比较两个 JSON。可按「基线、候选」顺序追加多对文件。
+
+```bash
+# 安装全行转换的签名包后运行
+./scripts/device_selftest.sh full-rows "mode=tabrows"
+# 换装末行转换的签名包后运行
+./scripts/device_selftest.sh last-row "mode=tabrows"
+python3 bench/lm/compare_tab_rows.py results/full-rows.json results/last-row.json
+```
+
+macOS 可用同一份探针和比较器。在仓库根目录，用 `macos/tools/bench/build_tab_rows.sh "$LIBDIR" "$RUNNER"` 将探针链接到要测的 Core ML 动态库目录，再运行 `"$RUNNER" "$MODEL_DIR" ios/bench/lm/tab_requests.tsv "$LABEL" > "$LABEL.json"`。`MODEL_DIR` 指向包含 `char_lm.mlmodelc` 的目录。将两版动态库放在独立目录，分别链接并保存两个探针。
+
 模型在引擎打开后由后台线程加载，就绪前候选不使用模型。新装的模型第一次加载时，系统要为神经网络引擎编译，约 8 秒；之后每次进程启动约 0.2 秒。
 
 ## 按键测试

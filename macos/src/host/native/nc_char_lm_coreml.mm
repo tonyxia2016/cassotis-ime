@@ -57,6 +57,9 @@
 
 #define CASSOTIS_EXPORT __attribute__((visibility("default")))
 #define NC_CHAR_LM_COREML 1
+#ifndef CASSOTIS_LM_FULL_CONTINUATION_ROWS
+#define CASSOTIS_LM_FULL_CONTINUATION_ROWS 0
+#endif
 
 // Multifunction models need iOS 18 / macOS 15, newer than every Core ML API used
 // here, and CharLmOpenModel, the only way to a model, checks for them first; the

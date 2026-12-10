@@ -28,7 +28,8 @@ keyboard = ["KeyboardSwiftUI/" + name for name in (
 targets = {
     "host": dict(
         name="CassotisPOC", ext="app", ptype="com.apple.product-type.application",
-        sources=["Host/AppDelegate.swift"] + bridge + sync, resources=["Host/PredictionField.html"],
+        sources=["Host/AppDelegate.swift", "../bench/lm/TabRowsProbe.mm"] + bridge + sync,
+        resources=["Host/PredictionField.html", "../bench/lm/tab_requests.tsv"],
         links=["-framework", "CloudKit"],
         bundle="$(CASSOTIS_HOST_ID)", plist="Host/Info.plist",
         header="Host/Host-Bridging-Header.h"),

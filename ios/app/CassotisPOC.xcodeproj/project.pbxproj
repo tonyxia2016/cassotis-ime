@@ -7,6 +7,7 @@
 	objects = {
 
 		33A034409ACA1D42DCE26C10 = {isa = PBXBuildFile; fileRef = 55F92844BD96512B0E32F2BF; };
+		C63DA3A044BC0A968D710838 = {isa = PBXBuildFile; fileRef = 1E53334390AE56D351F11902; };
 		6611492C4B758144344C1022 = {isa = PBXBuildFile; fileRef = A72A3729DBBBE9B7203F7AA8; };
 		835A6FF32751BF062E956153 = {isa = PBXBuildFile; fileRef = E2350F80BEE7A7487DE441D9; };
 		4C576B27E12D6892B285C337 = {isa = PBXBuildFile; fileRef = 656ECDE031BD055ED47A1422; };
@@ -15,6 +16,7 @@
 		6AB5C68BC55F9F9E87B29C47 = {isa = PBXBuildFile; fileRef = 54EBDFB41A2B97B64113A43A; };
 		C7F4552E4DEF2213D6ABE098 = {isa = PBXBuildFile; fileRef = 068CDDC298D4F51AAE49420E; };
 		B9CB2765E5FCB98E9A58090F = {isa = PBXBuildFile; fileRef = C5296A9DC170D30469EC8008; };
+		07D922DE2AB34E8E3A023B7A = {isa = PBXBuildFile; fileRef = 6FFB162843B2E459E9F73665; };
 		B392A25BED396C4676BFE8F2 = {isa = PBXBuildFile; fileRef = CAD36F85E6A3729FCF7711AA; };
 		DD4DE79EB1C5E91C9E488E12 = {isa = PBXBuildFile; fileRef = 14521C62C9E5FB08FAA8E404; };
 		4F2209D7C503EAE6C64DE8B1 = {isa = PBXBuildFile; fileRef = A72A3729DBBBE9B7203F7AA8; };
@@ -74,6 +76,7 @@
 		};
 
 		55F92844BD96512B0E32F2BF = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AppDelegate.swift"; path = "Host/AppDelegate.swift"; sourceTree = SOURCE_ROOT; };
+		1E53334390AE56D351F11902 = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; name = "TabRowsProbe.mm"; path = "../bench/lm/TabRowsProbe.mm"; sourceTree = SOURCE_ROOT; };
 		A72A3729DBBBE9B7203F7AA8 = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; name = "EngineBridge.mm"; path = "Keyboard/EngineBridge.mm"; sourceTree = SOURCE_ROOT; };
 		E2350F80BEE7A7487DE441D9 = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = "EngineClient.cpp"; path = "../client/EngineClient.cpp"; sourceTree = SOURCE_ROOT; };
 		656ECDE031BD055ED47A1422 = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = "replay.cpp"; path = "../bench/replay.cpp"; sourceTree = SOURCE_ROOT; };
@@ -82,6 +85,7 @@
 		54EBDFB41A2B97B64113A43A = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; name = "CloudSync.mm"; path = "../../macos/src/sync/CloudSync.mm"; sourceTree = SOURCE_ROOT; };
 		068CDDC298D4F51AAE49420E = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "KeyboardCloud.swift"; path = "Keyboard/KeyboardCloud.swift"; sourceTree = SOURCE_ROOT; };
 		C5296A9DC170D30469EC8008 = {isa = PBXFileReference; lastKnownFileType = text.html; name = "PredictionField.html"; path = "Host/PredictionField.html"; sourceTree = SOURCE_ROOT; };
+		6FFB162843B2E459E9F73665 = {isa = PBXFileReference; lastKnownFileType = text; name = "tab_requests.tsv"; path = "../bench/lm/tab_requests.tsv"; sourceTree = SOURCE_ROOT; };
 		CAD36F85E6A3729FCF7711AA = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "KeyboardViewController.swift"; path = "Keyboard/KeyboardViewController.swift"; sourceTree = SOURCE_ROOT; };
 		14521C62C9E5FB08FAA8E404 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CommandKeyboardController.swift"; path = "Keyboard/CommandKeyboardController.swift"; sourceTree = SOURCE_ROOT; };
 		F8C9F204141DC1EEDB4CEEE6 = {isa = PBXFileReference; lastKnownFileType = file; name = "dict_sc.db"; path = "../build/res/dict_sc.db"; sourceTree = SOURCE_ROOT; };
@@ -104,6 +108,7 @@
 			isa = PBXGroup;
 			children = (
 				55F92844BD96512B0E32F2BF,
+				1E53334390AE56D351F11902,
 				A72A3729DBBBE9B7203F7AA8,
 				E2350F80BEE7A7487DE441D9,
 				656ECDE031BD055ED47A1422,
@@ -112,6 +117,7 @@
 				54EBDFB41A2B97B64113A43A,
 				068CDDC298D4F51AAE49420E,
 				C5296A9DC170D30469EC8008,
+				6FFB162843B2E459E9F73665,
 				CAD36F85E6A3729FCF7711AA,
 				14521C62C9E5FB08FAA8E404,
 				F8C9F204141DC1EEDB4CEEE6,
@@ -224,6 +230,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				33A034409ACA1D42DCE26C10,
+				C63DA3A044BC0A968D710838,
 				6611492C4B758144344C1022,
 				835A6FF32751BF062E956153,
 				4C576B27E12D6892B285C337,
@@ -239,6 +246,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				B9CB2765E5FCB98E9A58090F,
+				07D922DE2AB34E8E3A023B7A,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

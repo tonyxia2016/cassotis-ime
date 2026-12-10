@@ -66,6 +66,7 @@ case "$platform" in
 esac
 printf '[clang %s] nc_char_lm_coreml\n' "$variant"
 xcrun clang++ -target "$target" -isysroot "$sdk" -std=c++20 -fobjc-arc -fmodules -fcxx-modules \
+    -DCASSOTIS_LM_FULL_CONTINUATION_ROWS="${CASSOTIS_LM_FULL_CONTINUATION_ROWS:-0}" \
     -O2 -g -Wall -Wextra -Werror -ffp-contract=off -fvisibility=hidden \
     -c "$engine/host/native/nc_char_lm_coreml.mm" -o "$out/nc_char_lm_coreml.o"
 

@@ -690,7 +690,15 @@ int CharLmContinue(CharLmHandle& h, const char16_t* context, const char16_t* pre
     std::vector<int64_t> positions(ids.size());
     for (size_t i = 0; i < positions.size(); ++i) positions[i] = static_cast<int64_t>(i);
     std::vector<int32_t> mask(ids.size() * ids.size(), 1);  // causal mask applies on top
-    auto outputs = CharLmRun(h, ids, positions, mask, 0, nullptr, true, options);
+    const std::vector<uint8_t>* read = nullptr;
+#if defined(NC_CHAR_LM_COREML) && !CASSOTIS_LM_FULL_CONTINUATION_ROWS
+    // The first choice reads only the last distribution. Core ML still builds
+    // the entire causal chain and returns every prefix for keys.Append below.
+    std::vector<uint8_t> last_row(ids.size(), 0);
+    last_row.back() = 1;  // ids always includes BOS
+    read = &last_row;
+#endif
+    auto outputs = CharLmRun(h, ids, positions, mask, 0, nullptr, true, options, read);
     int64_t length = static_cast<int64_t>(ids.size());
     CharLmKeys& keys = h.scratch;
     keys.Reset(h.layers, h.heads, h.head_dim, ids.size() + static_cast<size_t>(max_chars));

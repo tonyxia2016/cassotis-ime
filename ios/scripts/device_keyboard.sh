@@ -29,7 +29,7 @@ list_reports() {
 }
 pid_of() {
     xcrun devicectl device info processes --device "$device" 2>/dev/null \
-        | awk -v n="/CassotisKeyboard${1}.appex/" 'index($0,n){print $1; exit}'
+        | awk -v n="/CassotisKeyboard${1}.appex/" '!found && index($0,n){print $1; found=1}'
 }
 ext="$([[ "$field" == swiftui ]] && echo SwiftUI || echo "")"
 if [[ "${CASSOTIS_KEEP_EXTENSION:-0}" != 1 ]]; then
