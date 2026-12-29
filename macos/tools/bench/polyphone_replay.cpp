@@ -34,9 +34,45 @@ const Sample samples[] = {
     // These characters can occur past the first 256 candidates in a short composition.
     {"yiqiu", "荑 球", "荑 球"}, {"yi'qiu", "荑 球", "荑 球"}, {"xima", "蹊 马", "蹊 馬"},
     {"duo'ma", "㤞 马", "㤞 馬"},
+    // A whole syllable, its two-syllable word and its partials can coexist.
+    {"yue", "月", "月"}, {"yue", "余额", "餘額"}, {"yue", "余 额", "餘 額"},
+    {"yu'e", "余额", "餘額"}, {"xian", "西安", "西安"}, {"qie", "企鹅", "企鵝"},
+    {"jie", "饥饿", "飢餓"}, {"kuai", "酷爱", "酷愛"}, {"lian", "离岸", "離岸"},
+    {"zhanghuyue", "账户 余额", "賬戶 餘額"},
     {"ujxm", "单 县", "單 縣", xiaohe}, {"ijyu", "单于", "單于", xiaohe},
     {"vwma", "这 马", "這 馬", xiaohe}, {"yiqq", "荑 球", "荑 球", xiaohe},
 };
+
+Result type(EngineClient &client, const std::string &pinyin) {
+    Result result;
+    for (char letter : pinyin) {
+        Key key;
+        key.text.assign(1, letter);
+        result = client.key(key);
+    }
+    return result;
+}
+
+void checkFirstPage(EngineClient &client, State &state) {
+    const std::string word = state.dictionary ? "餘額" : "余额";
+    for (int size : {3, 5, 9}) {
+        client.reset();
+        state.pageSize = size;
+        client.setState(state);
+        client.surrounding("", 0);
+        auto page = type(client, "yue");
+        const int slot = std::min(3, size - 1);
+        if (int(page.candidates.size()) != size || page.candidates[0].text != "月" ||
+            page.candidates[1].text != "越" || page.candidates[slot].text != word ||
+            !page.candidates[slot].comment.empty())
+            throw std::runtime_error("yue must show both characters and a complete word");
+        Key pick;
+        pick.text = page.selectionKeys.substr(slot, 1);
+        auto result = client.key(pick);
+        if (!result.handled || !result.preedit.empty() || result.commit != word)
+            throw std::runtime_error("number key did not commit the displayed word");
+    }
+}
 
 void selectCandidate(EngineClient &client, Result &result, const std::string &word) {
     for (;;) {
@@ -68,11 +104,15 @@ int main(int argc, char **argv) {
     }
     client.active(true);
     auto state = client.state();
-    state.pageSize = 9;
     for (bool traditional : {false, true}) {
         state.dictionary = traditional;
         state.scheme = 0;
-        client.setState(state);
+        try {
+            checkFirstPage(client, state);
+        } catch (const std::exception &error) {
+            std::fprintf(stderr, "%s page size %d: %s\n", traditional ? "tc" : "sc", state.pageSize, error.what());
+            return 1;
+        }
         for (const Sample &sample : samples) {
             try {
                 client.reset();
@@ -81,12 +121,7 @@ int main(int argc, char **argv) {
                     state.scheme = sample.scheme;
                     client.setState(state);
                 }
-                Result result;
-                for (char letter : std::string(sample.pinyin)) {
-                    Key key;
-                    key.text.assign(1, letter);
-                    result = client.key(key);
-                }
+                auto result = type(client, sample.pinyin);
                 std::istringstream selections(traditional ? sample.traditional : sample.simplified);
                 std::string word, expected;
                 while (selections >> word) {

@@ -6105,11 +6105,15 @@ begin
             seen.AddOrSetValue(Trim(m_candidates[idx].text) + #1 +
                 Trim(m_candidates[idx].comment), True);
         for idx := 0 to High(partials) do
+        begin
+            // Complete words take priority over the last partials at the cap.
+            if Length(m_candidates) >= c_single_syllable_total_limit then Break;
             if not seen.ContainsKey(Trim(partials[idx].text) + #1 +
                 Trim(partials[idx].comment)) then
             begin
                 m_candidates := m_candidates + [partials[idx]];
             end;
+        end;
     finally
         seen.Free;
     end;
@@ -170767,6 +170771,39 @@ var
         end;
     end;
 
+    // A whole syllable can also spell a word (yue = yu'e, xian = xi'an).
+    // Look up the explicit reading only for this page. Feeding these words
+    // into the single-character lookup would also change sentence decoding.
+    procedure insert_split_syllable_words;
+    var
+        head, tail: string;
+        words: TncCandidateList;
+        word: TncCandidate;
+        slot: Integer;
+    begin
+        if (Length(relaxed_single_syllables) <> 2) or (m_dictionary = nil) or
+            (not is_single_full_syllable_composition) then Exit;
+        head := relaxed_single_syllables[0].text;
+        tail := relaxed_single_syllables[1].text;
+        if (not nc_is_canonical_pinyin_syllable(head)) or
+            (not nc_is_canonical_pinyin_syllable(tail)) or
+            (not m_dictionary.lookup(head + #39 + tail, words)) then Exit;
+
+        // Keep the leading characters and show the best word even on a
+        // three-item page. Other exact readings start on the next page.
+        slot := Min(3, visible_page_size - 1);
+        for word in words do
+        begin
+            if Length(m_candidates) >= c_single_syllable_total_limit then Break;
+            if (word.comment <> '') or (get_candidate_text_unit_count(word.text) <> 2) or
+                (not (m_dictionary.is_base_entry(normalized_pinyin, word.text) or
+                m_dictionary.is_user_entry(normalized_pinyin, word.text))) or
+                (find_display_candidate(word.text, '') >= 0) then Continue;
+            insert_display_candidate(word, word.text, slot);
+            slot := Max(slot + 1, visible_page_size);
+        end;
+    end;
+
     function display_complete_text_matches_explicit_apostrophe_boundary(
         const text_value: string): Boolean;
     var
@@ -187207,6 +187244,7 @@ begin
             end;
         end;
         filter_display_single_syllable_prefix_partials;
+        insert_split_syllable_words;
         restore_split_syllable_partials(split_syllable_partials);
         note_display_phase('single');
         build_current_page_result;

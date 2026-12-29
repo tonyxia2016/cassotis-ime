@@ -71,6 +71,20 @@ int main(int argc, char **argv) {
         auto state = client.state();
         state.pageSize = 9;
         client.setState(state);
+        const auto ambiguous = type(client, "yue");
+        const auto balance = findWord(client, ambiguous, "余额");
+        check(ambiguous.candidates.front().text == "月" && balance.page == 0 &&
+              balance.word.comment.empty(), "yue must offer both the character and the whole word");
+        if (ambiguous.pending) client.poll();
+        auto selected = release(client, balance);
+        check(selected.handled && selected.commit == "余额" && selected.preedit.empty(),
+              "selecting the two-syllable word must consume the entire input");
+        client.reset();
+        const auto alternatives = type(client, "lian");
+        const auto offshore = findWord(client, alternatives, "离岸");
+        check(offshore.page > 0 && release(client, offshore).commit == "离岸",
+              "additional split words must remain selectable on scrolled pages");
+        client.reset();
         const auto display = type(client, "shanxian");
         const auto first = findWord(client, display, "单");
         check(first.page > display.page, "fixture did not exercise a scrolled page");
