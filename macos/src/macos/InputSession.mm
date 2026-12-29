@@ -831,21 +831,29 @@ static NSUInteger predictionRightLength(id<IMKTextInput> client, NSUInteger care
 - (void)apply:(const cassotis::Result &)r refreshing:(BOOL)refreshing {
     if(!r.preedit.empty()) [self cancelModeFeedback];
     BOOL settling=r.predictionMode==cassotis::PredictionMode::Commit && [self prepareMarkedEmptyLine:str(_result.preedit).length];
+    // insertText replaces the mark and leaves the caret before any trailing
+    // text. Only a cancellation needs an empty mark. A candidate refresh
+    // with unchanged text and styling should not touch the editor either.
+    const bool updateMark=r.preedit.empty()
+        ? r.commit.empty() && !_result.preedit.empty()
+        : !r.commit.empty() || r.preedit!=_result.preedit || r.warnings!=_result.warnings;
     _result=r;
     _pollAttempts=0;
     id client=self.client;
     @try {
         if(!r.commit.empty()) [client insertText:str(r.commit) replacementRange:NSMakeRange(NSNotFound,NSNotFound)];
         if(self.client!=client || !_active) return;
-        NSMutableAttributedString *marked=[[NSMutableAttributedString alloc] initWithString:str(r.preedit)
-            attributes:@{NSUnderlineStyleAttributeName:@(NSUnderlineStyleSingle)}];
-        for(const auto &span:r.warnings) {
-            if(span.start<=marked.length && span.length>0 && span.length<=marked.length-span.start)
-                [marked addAttributes:[self markedTextAttributesForRange:NSMakeRange(span.start,span.length)]
-                    range:NSMakeRange(span.start,span.length)];
+        if(updateMark) {
+            NSMutableAttributedString *marked=[[NSMutableAttributedString alloc] initWithString:str(r.preedit)
+                attributes:@{NSUnderlineStyleAttributeName:@(NSUnderlineStyleSingle)}];
+            for(const auto &span:r.warnings) {
+                if(span.start<=marked.length && span.length>0 && span.length<=marked.length-span.start)
+                    [marked addAttributes:[self markedTextAttributesForRange:NSMakeRange(span.start,span.length)]
+                        range:NSMakeRange(span.start,span.length)];
+            }
+            [client setMarkedText:marked selectionRange:NSMakeRange(marked.length,0)
+                replacementRange:NSMakeRange(NSNotFound,NSNotFound)];
         }
-        [client setMarkedText:marked selectionRange:NSMakeRange(marked.length,0)
-            replacementRange:NSMakeRange(NSNotFound,NSNotFound)];
         if(self.client==client && _active) {
             if(r.predictionMode==cassotis::PredictionMode::Commit && !_committing) {
                 ++_predictionSequence;

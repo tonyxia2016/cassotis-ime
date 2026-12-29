@@ -37,7 +37,11 @@ struct CandidatePage {
     int32_t page = 0;
     std::vector<Candidate> candidates;
 };
-struct PreeditWarning { uint32_t start = 0, length = 0; uint8_t kind = 0; };
+struct PreeditWarning {
+    uint32_t start = 0, length = 0;
+    uint8_t kind = 0;
+    bool operator==(const PreeditWarning &) const = default;
+};
 enum class CompletionSource : uint8_t { None, UserExact, BaseExact, Transition, LongTransition, LongNeural, DocumentCopy, ExactTailFallback, CustomPhrase };
 enum class LeftContextSource : uint8_t { None, Segment, Document, Session };
 enum class PredictionMode : uint8_t { None, Commit, List, Append };

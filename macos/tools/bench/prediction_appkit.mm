@@ -134,6 +134,47 @@ static void effort(CassotisInputSession *session, BenchField *field) {
     check(key(session,@" ",kVK_Space),"pinyin selection");
     check([field.string isEqual:@"努力"],"initial host commit");
 }
+static void checkPairedPunctuation(CassotisInputSession *session, BenchField *field, cassotis::EngineClient &admin) {
+    auto settings=admin.state(false);
+    for(bool full : {true,false}) for(bool prediction : {true,false}) {
+        [session deactivate];
+        field.string=@"";
+        settings.flags=(settings.flags&~3)|(full?2:0); // Chinese punctuation or ASCII pass-through
+        settings.predictionEnabled=prediction;
+        admin.setState(settings);
+        [session activate:field];
+        auto expect=[&](NSString *body,const char *what) {
+            NSString *text=[NSString stringWithFormat:full?@"（%@）":@"(%@)",body];
+            check([field.string isEqual:text] && !field.hasMarkedText &&
+                  NSEqualRanges(field.selectedRange,NSMakeRange(1+body.length,0)),what);
+        };
+        // Type both delimiters before moving left, including keys passed on to the host.
+        if(!key(session,@"(",kVK_ANSI_9,NSEventModifierFlagShift))
+            [field insertText:@"(" replacementRange:NSMakeRange(NSNotFound,0)];
+        if(!key(session,@")",kVK_ANSI_0,NSEventModifierFlagShift))
+            [field insertText:@")" replacementRange:NSMakeRange(NSNotFound,0)];
+        check(NSEqualRanges(field.selectedRange,NSMakeRange(2,0)),"caret after typing the pair");
+        check(!key(session,@"\uF702",kVK_LeftArrow),"pass left arrow through to the editor");
+        [field moveLeft:nil];
+        expect(@"","caret inside the pair");
+        letters(session,@"nuli");
+        field.markedAt=0;
+        if(prediction) [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.12]];
+        check(prediction?key(session,@" ",kVK_Space):key(session,@"1",kVK_ANSI_1),"select by keyboard inside the pair");
+        expect(@"努力","first commit inside the pair");
+        check(!field.markedAt,"no redundant marked text during reranking or after commit");
+        letters(session,@"mingtian");
+        field.markedAt=0;
+        NSButton *first=button(session.panel.contentView,@"candidate-0");
+        check([first accessibilityPerformPress],"click the next word inside the pair");
+        [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.10]];
+        expect(@"努力明天","second commit stays inside the pair after pending updates");
+        check(!field.markedAt,"no empty marked text after candidate click");
+        letters(session,@"a");
+        check(key(session,@"\x1b",kVK_Escape),"cancel inside the pair");
+        expect(@"努力明天","cancel clears only the outstanding marked text");
+    }
+}
 static double percentile(std::vector<double> values) {
     std::sort(values.begin(),values.end());
     return values[(values.size()-1)*95/100];
@@ -217,6 +258,7 @@ int main(int argc, char **argv) { @autoreleasepool {
             "\"missing_candidate\":%u,\"missing_tab\":%u,\"key_to_marked_p95_ms\":%.3f,\"key_to_candidate_p95_ms\":%.3f,"
             "\"key_to_tab_p95_ms\":%.3f,\"space_to_host_p95_ms\":%.3f,\"tab_host_matches\":%u}\n",
             samples,noMarked,noCandidate,noTab,p95(marked),p95(firstCandidate),p95(tab),p95(hostCommit),tabCommits);
+        checkPairedPunctuation(session,field,admin);
         [session deactivate];
         return noCandidate || noMarked ? 1 : 0;
     }
@@ -414,6 +456,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         [session.panel displayIfNeeded];
         painted.push_back((NSProcessInfo.processInfo.systemUptime-field.wroteAt)*1000);
     }}
+    checkPairedPunctuation(session,field,admin);
     [session deactivate]; [window orderOut:nil];
     std::printf("{\"samples\":%d,\"insert_to_panel_p95_ms\":%.3f,\"key_to_panel_p95_ms\":%.3f,"
         "\"forced_display_p95_ms\":%.3f,\"first_insert_to_panel_ms\":%.3f,\"first_key_to_panel_ms\":%.3f}\n",

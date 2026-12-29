@@ -66,6 +66,15 @@ xcrun simctl spawn "$UDID" defaults write -g AppleKeyboards -array "en_US@sw=QWE
 ./scripts/sim_keyboard.sh swiftui 'mode=type prediction=1 learning=0 lm=0 pace=600 keys=nuli___ hostedit=chain'
 ```
 
+括号内连续选词的回归用例先输入一对括号，再左移一格，点选“努力”后继续打拼音，用空格确认“明天”。原生输入框和网页分别核对两次上屏后的正文与光标，预期为 `（努力|）`、`（努力明天|）`，半角括号同样处理。`|` 表示光标。保持 `pace=600`，以便宿主在下一次输入前检查选区。
+
+```bash
+for host in '' web-; do
+  ./scripts/sim_keyboard.sh swiftui "mode=type prediction=1 learning=0 lm=0 pace=600 hostedit=${host}pair-full keys={sym:（}{sym:）}{left}nuli#1mingtian_"
+  ./scripts/sim_keyboard.sh swiftui "mode=type prediction=1 learning=0 lm=0 pace=600 hostedit=${host}pair-half keys={sym:(}{sym:)}{left}nuli#1mingtian_"
+done
+```
+
 ## iCloud 自动同步
 
 「言泉」App 和键盘内长按 `123` 打开的设置面板都有「iCloud 自动同步」开关，初始为开启，关闭只影响这部设备。键盘需要系统授予新版「言泉」完全访问权限才能联网。键盘打字、学习和保存短语可离线使用。系统为每个键盘扩展分别保存启用状态和权限。[Apple 自定义键盘文档](https://developer.apple.com/library/archive/documentation/General/Conceptual/ExtensibilityPG/CustomKeyboard.html)

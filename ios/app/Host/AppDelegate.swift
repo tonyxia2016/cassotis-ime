@@ -135,6 +135,7 @@ final class HostViewController: UIViewController, UITextViewDelegate, WKNavigati
   private let status = UILabel()
   private let syncSwitch = UISwitch()
   private var command: String?
+  private var requestedKeyboard: String?
   private var field = "uikit"
   private var saved = 0
   private var predictionProbe: String?
@@ -208,6 +209,9 @@ final class HostViewController: UIViewController, UITextViewDelegate, WKNavigati
     }
     if let index = arguments.firstIndex(of: "--field"), index + 1 < arguments.count {
       field = arguments[index + 1]
+    }
+    if let index = arguments.firstIndex(of: "--keyboard"), index + 1 < arguments.count {
+      requestedKeyboard = arguments[index + 1]
     }
     if let index = arguments.firstIndex(of: "--pasteboard"), index + 1 < arguments.count {
       let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -327,9 +331,8 @@ final class HostViewController: UIViewController, UITextViewDelegate, WKNavigati
     } else {
       activeField.becomeFirstResponder()
     }
-    if let index = arguments.firstIndex(of: "--keyboard"), index + 1 < arguments.count {
-      let bundle = arguments[index + 1]
-      DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { self.selectKeyboard(bundle) }
+    if webCommand == nil, let requestedKeyboard {
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { self.selectKeyboard(requestedKeyboard) }
     }
     if arguments.contains("--dump-input-modes") { dumpInputModeMethods() }
   }
@@ -346,7 +349,10 @@ final class HostViewController: UIViewController, UITextViewDelegate, WKNavigati
     // A page can finish loading before its scene receives the keyboard.
     DispatchQueue.main.asyncAfter(deadline: .now() + 1.55) {
       webView.becomeFirstResponder()
-      webView.evaluateJavaScript("focusCommand()")
+      webView.evaluateJavaScript("focusCommand()") { pending, _ in
+        // WebKit can finish loading after the native fields would already have switched.
+        if pending as? Bool == true, let bundle = self.requestedKeyboard { self.selectKeyboard(bundle) }
+      }
     }
   }
 
@@ -448,8 +454,10 @@ final class HostViewController: UIViewController, UITextViewDelegate, WKNavigati
   // after that tap and before the extension emits its ordinary report.
   private func probePredictionEdit(_ field: UITextView, edit: String) {
     let inNote = edit.hasPrefix("note-")
-    let suffix = inNote ? noteSuffix : ""
-    let anchor = inNote ? Self.notePrefix + "努力" + suffix : "努力"
+    let pair = ["pair-full": "（）", "pair-half": "()"][edit]
+    let prefix = inNote ? Self.notePrefix : String(pair?.prefix(1) ?? "")
+    let suffix = inNote ? noteSuffix : String(pair?.suffix(1) ?? "")
+    let anchor = prefix + "努力" + suffix
     guard !probeStarted, field === activeField, field.text == anchor else { return }
     probeStarted = true
     let other = field === textView ? swiftUIView : textView
@@ -460,7 +468,7 @@ final class HostViewController: UIViewController, UITextViewDelegate, WKNavigati
         other.text = "努力"
         other.becomeFirstResponder()
       case "selection": field.selectedRange = NSRange(location: 0, length: 1)
-      case "unchanged", "chain", "manual", "note-chain", "note-manual": break
+      case "unchanged", "chain", "manual", "note-chain", "note-manual", "pair-full", "pair-half": break
       case "note-left", "note-right", "note-anchor", "note-hidden-right":
         let (original, replacement): (String, String)
         switch edit {
@@ -512,6 +520,8 @@ final class HostViewController: UIViewController, UITextViewDelegate, WKNavigati
       // after that edit, still before the scripted candidate tap at 600 ms.
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
         let beforeRange = field.selectedRange
+        let insidePair = pair == nil || (field.markedTextRange == nil &&
+          beforeRange == NSRange(location: (prefix + "努力").utf16.count, length: 0))
         let otherRange = other.selectedRange
         let before = [field.text ?? "", other.text ?? ""]
         // At pace=600, read after the last requested key and before the keyboard
@@ -521,10 +531,10 @@ final class HostViewController: UIViewController, UITextViewDelegate, WKNavigati
         switch edit {
         case "unchanged": (expectedText, delay) = ("努力学习", 0.65)
         case "chain": (expectedText, delay) = ("努力学习方法", 1.25)
-        case "manual": (expectedText, delay) = ("努力明天", 5.45)
+        case "manual", "note-manual", "pair-full", "pair-half":
+          (expectedText, delay) = (prefix + "努力明天" + suffix, 5.45)
         case "retype": (expectedText, delay) = ("改动明天", 5.45)
         case "note-chain": (expectedText, delay) = (Self.notePrefix + "努力学习方法" + suffix, 1.25)
-        case "note-manual": (expectedText, delay) = (Self.notePrefix + "努力明天" + suffix, 5.45)
         default: (expectedText, delay) = (before[0], 0.65)
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
@@ -538,12 +548,14 @@ final class HostViewController: UIViewController, UITextViewDelegate, WKNavigati
           let end = expected.utf16.count - suffix.utf16.count
           let expectedRange = expected == before[0] ? beforeRange : NSRange(location: end, length: 0)
           let afterRange = field.selectedRange
+          let validSelection = insidePair && (pair == nil || field.markedTextRange == nil)
+            && afterRange == expectedRange && other.selectedRange == otherRange
           let report: [String: Any] = ["host_edit": edit, "before_tap": before, "after_tap": after,
             "other_focused": other.isFirstResponder, "selection_length": afterRange.length,
             "before_selection": [beforeRange.location, beforeRange.length],
             "after_selection": [afterRange.location, afterRange.length],
             "unexpected_writes": after == [expected, before[1]] ? 0 : 1,
-            "unexpected_selection_changes": afterRange == expectedRange && other.selectedRange == otherRange ? 0 : 1]
+            "unexpected_selection_changes": validSelection ? 0 : 1]
           if let data = try? JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]),
             let json = String(data: data, encoding: .utf8) { self.save(json) }
         }

@@ -1196,8 +1196,13 @@ class CommandKeyboardController: UIInputViewController {
     lastResult = result
     if !result.commit.isEmpty {
       predictionMutating = true
-      textDocumentProxy.setMarkedText("", selectedRange: NSRange(location: 0, length: 0))
-      textDocumentProxy.unmarkText()
+      // Consume the current mark once. An empty mark after insertText would
+      // start another edit at the new caret, possibly before a closing delimiter.
+      if !preedit.isEmpty {
+        textDocumentProxy.setMarkedText("", selectedRange: NSRange(location: 0, length: 0))
+        textDocumentProxy.unmarkText()
+        preedit = ""
+      }
       textDocumentProxy.insertText(result.commit)
     }
     if result.preedit != preedit {
